@@ -10,6 +10,10 @@
   active tab, and to add, edit and delete them.
 - Terminal UI: `F11` snippet picker that sends a saved command.
 
+### Changed
+
+- Updated dependencies to their latest compatible versions.
+
 ### Security
 
 - Updated serde_json, curve25519-dalek and p521 to versions that fix
