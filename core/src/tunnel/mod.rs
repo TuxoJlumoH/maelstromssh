@@ -88,8 +88,8 @@ enum Stop {
 impl Forwarder {
     /// Takes the session's server-event stream to dispatch remote forwards.
     pub fn new(session: &mut Session) -> Self {
+        let map = session.remote_forwards();
         let remote = session.take_events().map(|rx| {
-            let map = RemoteMap::default();
             tokio::spawn(remote_dispatcher(rx, map.clone()));
             map
         });
@@ -132,18 +132,37 @@ impl Forwarder {
                     Error::Other("remote forwarding is not available on this session".into())
                 })?;
                 let bind_host = remote_bind_host(&rule.bind_host).to_string();
-                let bound = self
-                    .handle
-                    .tcpip_forward(&bind_host, rule.bind_port)
-                    .await?;
+                let pre_registered = if rule.bind_port != 0 {
+                    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.insert(rule.bind_port, (dest_host.clone(), dest_port))
+                } else {
+                    None
+                };
+                let bound = match self.handle.tcpip_forward(&bind_host, rule.bind_port).await {
+                    Ok(bound) => bound,
+                    Err(e) => {
+                        if rule.bind_port != 0 {
+                            let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+                            match pre_registered {
+                                Some(prev) => {
+                                    guard.insert(rule.bind_port, prev);
+                                }
+                                None => {
+                                    guard.remove(&rule.bind_port);
+                                }
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
                 let port = if rule.bind_port == 0 {
+                    map.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(bound, (dest_host, dest_port));
                     bound
                 } else {
                     rule.bind_port
                 };
-                map.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(port, (dest_host, dest_port));
                 ActiveForward {
                     info: ForwardInfo::Remote { port, dest },
                     stop: Stop::Remote {
@@ -277,10 +296,13 @@ async fn remote_dispatcher(mut rx: UnboundedReceiver<ServerEvent>, map: RemoteMa
             forwarded_port,
             ..
         } = evt;
+        let Ok(port) = u16::try_from(forwarded_port) else {
+            continue;
+        };
         let dest = map
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&(forwarded_port as u16))
+            .get(&port)
             .cloned();
         if let Some((host, port)) = dest {
             tokio::spawn(async move {
@@ -463,5 +485,233 @@ mod tests {
         assert_eq!(parse_socks_addr(&[0x01, 1, 2]), None);
         assert_eq!(parse_socks_addr(&[0x09]), None);
         assert_eq!(parse_socks_addr(&[]), None);
+    }
+
+    struct TunnelTestServer {
+        stream_payload: Option<Vec<u8>>,
+    }
+
+    impl russh::server::Handler for TunnelTestServer {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            password: &str,
+        ) -> std::result::Result<russh::server::Auth, Self::Error> {
+            Ok(if password == "pw" {
+                russh::server::Auth::Accept
+            } else {
+                russh::server::Auth::reject()
+            })
+        }
+
+        async fn tcpip_forward(
+            &mut self,
+            _address: &str,
+            port: &mut u32,
+            _session: &mut russh::server::Session,
+        ) -> std::result::Result<bool, Self::Error> {
+            if *port == 0 {
+                *port = 4464;
+            }
+            Ok(true)
+        }
+
+        async fn cancel_tcpip_forward(
+            &mut self,
+            _address: &str,
+            _port: u32,
+            _session: &mut russh::server::Session,
+        ) -> std::result::Result<bool, Self::Error> {
+            Ok(true)
+        }
+
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: Channel<russh::server::Msg>,
+            _host_to_connect: &str,
+            _port_to_connect: u32,
+            _originator_address: &str,
+            _originator_port: u32,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> std::result::Result<(), Self::Error> {
+            let Some(payload) = self.stream_payload.clone() else {
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            };
+            reply.accept().await;
+            let mut stream = channel.into_stream();
+            tokio::spawn(async move {
+                let _ = stream.write_all(&payload).await;
+                let _ = stream.shutdown().await;
+            });
+            Ok(())
+        }
+    }
+
+    struct TunnelPrompter;
+    impl crate::prompt::Prompter for TunnelPrompter {
+        fn secret(&self, _: &str) -> Option<String> {
+            Some("pw".into())
+        }
+        fn confirm_host_key(&self, _: &str, _: u16, _: &str) -> bool {
+            false
+        }
+        fn keyboard_interactive(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[crate::prompt::KiPrompt],
+        ) -> Option<Vec<String>> {
+            None
+        }
+    }
+
+    async fn spawn_tunnel_server(
+        stream_payload: Option<Vec<u8>>,
+    ) -> (u16, tokio::sync::oneshot::Receiver<russh::server::Handle>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut config = russh::server::Config::default();
+        config.keys = vec![crate::keys::generate(crate::keys::KeyKind::Ed25519, "").unwrap()];
+        config.methods = russh::MethodSet::from(&[russh::MethodKind::Password][..]);
+        let config = Arc::new(config);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let handler = TunnelTestServer { stream_payload };
+            if let Ok(session) = russh::server::run_stream(config, socket, handler).await {
+                let _ = tx.send(session.handle());
+                let _ = session.await;
+            }
+        });
+        (port, rx)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_forwarding_rejects_unregistered_and_out_of_range_and_accepts_registered() {
+        let (port, handle_rx) = spawn_tunnel_server(None).await;
+        let mut session = Session::connect(
+            "127.0.0.1",
+            port,
+            "alice",
+            &crate::config::AuthMethod::Password,
+            Arc::new(TunnelPrompter),
+            Arc::new(crate::ssh::AcceptAll),
+        )
+        .await
+        .unwrap();
+        let server_handle = handle_rx.await.unwrap();
+
+        // Start a local echo server for the registered remote forward target.
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let forwarder = Forwarder::new(&mut session);
+
+        // Unregistered port must be rejected before acceptance.
+        assert!(
+            server_handle
+                .channel_open_forwarded_tcpip("127.0.0.1", 9999, "127.0.0.1", 1000)
+                .await
+                .is_err()
+        );
+
+        // Register port 4464 (== 70_000 as u16) via Forwarder.
+        let rule = ForwardRule {
+            kind: ForwardKind::Remote,
+            bind_host: "127.0.0.1".into(),
+            bind_port: 4464,
+            dest_host: Some("127.0.0.1".into()),
+            dest_port: Some(echo_port),
+        };
+        let active = forwarder.start(&rule).await.unwrap();
+        assert!(matches!(
+            active.info,
+            ForwardInfo::Remote { port: 4464, .. }
+        ));
+
+        // Out-of-range u32 port whose low 16 bits match 4464 (70_000 == 65536 + 4464)
+        // must STILL be rejected instead of truncating to 4464.
+        assert!(
+            server_handle
+                .channel_open_forwarded_tcpip("127.0.0.1", 70_000, "127.0.0.1", 1000)
+                .await
+                .is_err()
+        );
+
+        // Registered port 4464 succeeds and bridges traffic to the local echo server.
+        let ch = server_handle
+            .channel_open_forwarded_tcpip("127.0.0.1", 4464, "127.0.0.1", 1000)
+            .await
+            .unwrap();
+        let mut ch_stream = ch.into_stream();
+        ch_stream.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        ch_stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+
+        active.stop().await.unwrap();
+        // Stopped forward is unregistered and rejected again.
+        assert!(
+            server_handle
+                .channel_open_forwarded_tcpip("127.0.0.1", 4464, "127.0.0.1", 1000)
+                .await
+                .is_err()
+        );
+        session.disconnect().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_transfers_exceeding_window_do_not_stall_active_reader() {
+        // 3 MiB exceeds russh's default 2 MiB initial channel window.
+        let payload = vec![0x5Au8; 3 * 1024 * 1024];
+        let (port, _rx) = spawn_tunnel_server(Some(payload.clone())).await;
+        let session = Session::connect(
+            "127.0.0.1",
+            port,
+            "alice",
+            &crate::config::AuthMethod::Password,
+            Arc::new(TunnelPrompter),
+            Arc::new(crate::ssh::AcceptAll),
+        )
+        .await
+        .unwrap();
+
+        let local_addr = forward_local(session.handle(), "127.0.0.1", 0, "dest".into(), 1234)
+            .await
+            .unwrap();
+
+        // Connection 1 stays open without reading (stalled reader).
+        let _stalled = TcpStream::connect(local_addr).await.unwrap();
+
+        // Connection 2 reads the full 3 MiB payload concurrently without stalling.
+        let mut active = TcpStream::connect(local_addr).await.unwrap();
+        let mut received = Vec::with_capacity(payload.len());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            active.read_to_end(&mut received),
+        )
+        .await
+        .expect("active reader timed out behind stalled channel")
+        .unwrap();
+        assert_eq!(received.len(), payload.len());
+        assert!(received.iter().all(|&b| b == 0x5A));
+
+        session.disconnect().await.unwrap();
     }
 }

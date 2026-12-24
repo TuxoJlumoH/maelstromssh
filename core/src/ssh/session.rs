@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::Channel;
@@ -23,6 +24,10 @@ pub struct Session {
     /// Server-initiated channel events (remote forwarding). Taken by the
     /// tunnel module when remote forwards are requested.
     events: Option<mpsc::UnboundedReceiver<ServerEvent>>,
+    /// Active remote-forwarded ports mapped to their local destinations,
+    /// shared with `ClientHandler` so unsolicited `forwarded-tcpip` opens are
+    /// rejected before acceptance.
+    remote_forwards: Arc<Mutex<HashMap<u16, (String, u16)>>>,
 }
 
 /// A shareable channel-opening handle, handed to long-lived background tasks
@@ -48,11 +53,13 @@ impl ClientHandle {
     /// Asks the server to listen on `addr:port` for remote forwarding.
     /// Returns the actual bound port (meaningful when `port == 0`).
     pub async fn tcpip_forward(&self, addr: &str, port: u16) -> Result<u16> {
-        self.0
+        let bound = self
+            .0
             .tcpip_forward(addr, port as u32)
             .await
-            .map(|p| p as u16)
-            .map_err(Error::Ssh)
+            .map_err(Error::Ssh)?;
+        u16::try_from(bound)
+            .map_err(|_| Error::Other(format!("server returned invalid forwarded port {bound}")))
     }
 
     /// Cancels a previously requested remote forward.
@@ -100,7 +107,7 @@ impl Session {
 
         let mut jump_handles: Vec<Arc<Handle<ClientHandler>>> = Vec::with_capacity(jumps.len());
         for (hop, keys) in jumps.iter().zip(jump_keys) {
-            let (handle, _rx) = match jump_handles.last() {
+            let (handle, _rx, _rf) = match jump_handles.last() {
                 None => {
                     let socket = crate::net::connect(&hop.host, hop.port, "sshd").await?;
                     Self::handshake_and_auth(
@@ -139,7 +146,7 @@ impl Session {
             jump_handles.push(handle);
         }
 
-        let (handle, rx) = match jump_handles.last() {
+        let (handle, rx, remote_forwards) = match jump_handles.last() {
             None => {
                 let socket = crate::net::connect(host, port, "sshd").await?;
                 Self::handshake_and_auth(
@@ -180,6 +187,7 @@ impl Session {
             handle,
             jump_handles,
             events: Some(rx),
+            remote_forwards,
         })
     }
 
@@ -196,23 +204,25 @@ impl Session {
     ) -> Result<(
         Arc<Handle<ClientHandler>>,
         mpsc::UnboundedReceiver<ServerEvent>,
+        Arc<Mutex<HashMap<u16, (String, u16)>>>,
     )>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let config = Arc::new(client::Config {
-            keepalive_interval: Some(KEEPALIVE_INTERVAL),
-            keepalive_max: KEEPALIVE_MAX,
-            ..Default::default()
-        });
+        let mut config = client::Config::default();
+        config.keepalive_interval = Some(KEEPALIVE_INTERVAL);
+        config.keepalive_max = KEEPALIVE_MAX;
+        let config = Arc::new(config);
         let (tx, rx) = mpsc::unbounded_channel();
         let rejection = Arc::new(std::sync::Mutex::new(None));
+        let remote_forwards = Arc::new(Mutex::new(HashMap::new()));
         let handler = ClientHandler {
             host: host.to_string(),
             port,
             verifier,
             events: tx,
             rejection: rejection.clone(),
+            remote_forwards: remote_forwards.clone(),
         };
 
         let mut handle = match client::connect_stream(config, stream, handler).await {
@@ -240,7 +250,7 @@ impl Session {
             });
         }
 
-        Ok((Arc::new(handle), rx))
+        Ok((Arc::new(handle), rx, remote_forwards))
     }
 
     /// Opens an interactive shell channel with a PTY, matching the given
@@ -315,6 +325,12 @@ impl Session {
     /// it has already been taken.
     pub fn take_events(&mut self) -> Option<mpsc::UnboundedReceiver<ServerEvent>> {
         self.events.take()
+    }
+
+    /// Returns the shared remote-forward registry checked by `ClientHandler`
+    /// before accepting `forwarded-tcpip` channels.
+    pub(crate) fn remote_forwards(&self) -> Arc<Mutex<HashMap<u16, (String, u16)>>> {
+        self.remote_forwards.clone()
     }
 }
 

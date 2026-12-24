@@ -13,6 +13,11 @@ pub async fn connect_env() -> Result<Connection> {
     Ok(AgentClient::connect_env().await?)
 }
 
+#[cfg(test)]
+pub(crate) async fn connect_uds(path: &std::path::Path) -> Result<Connection> {
+    Ok(AgentClient::connect_uds(path).await?)
+}
+
 pub async fn list_identities(agent: &mut Connection) -> Result<Vec<AgentIdentity>> {
     Ok(agent.request_identities().await?)
 }

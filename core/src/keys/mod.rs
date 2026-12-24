@@ -57,14 +57,23 @@ pub fn load_openssh(path: &Path, passphrase: Option<&str>) -> Result<PrivateKey>
 pub fn save_openssh(key: &PrivateKey, path: &Path) -> Result<()> {
     use std::io::Write;
     let pem = key.to_openssh(russh::keys::ssh_key::LineEnding::default())?;
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(pem.as_bytes())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(!cfg!(unix));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // Restrict an existing file before truncating and writing the key.
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.set_len(0)?;
     }
+    file.write_all(pem.as_bytes())?;
     Ok(())
 }
 
@@ -111,11 +120,16 @@ pub fn list_ssh_keys(ssh_dir: &Path) -> Result<Vec<PublicKeyInfo>> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+        let Ok(raw) = std::fs::read(&path) else {
             continue;
         };
-        let line = raw.lines().next().unwrap_or("").trim();
-        let Ok(pubkey) = PublicKey::from_openssh(line) else {
+        let line_bytes = raw
+            .split(|&b| b == b'\n')
+            .next()
+            .unwrap_or(&[])
+            .trim_ascii();
+        let line = String::from_utf8_lossy(line_bytes);
+        let Ok(pubkey) = PublicKey::from_openssh(line.as_ref()) else {
             continue;
         };
         let priv_path = ssh_dir.join(stem);
@@ -126,7 +140,7 @@ pub fn list_ssh_keys(ssh_dir: &Path) -> Result<Vec<PublicKeyInfo>> {
             algorithm: pubkey.algorithm().to_string(),
             fingerprint: pubkey.fingerprint(HashAlg::Sha256).to_string(),
             comment: pubkey.comment().to_string(),
-            openssh: line.to_string(),
+            openssh: line.into_owned(),
         });
     }
     keys.sort_by(|a, b| a.name.cmp(&b.name));
@@ -253,6 +267,137 @@ mod tests {
         let listed = list_ssh_keys(&dir).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0], info);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "maelstromssh-keys-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn encrypted_rsa_roundtrip_and_wrong_passphrase() {
+        let dir = temp_dir("enc-rsa");
+        let path = dir.join("id_rsa");
+        let key = generate(KeyKind::Rsa { bits: 2048 }, "rsa@test").unwrap();
+        let encrypted = key
+            .encrypt(&mut UnwrapErr(SysRng), "correct-horse-battery")
+            .unwrap();
+        save_openssh(&encrypted, &path).unwrap();
+
+        assert!(load_openssh(&path, Some("wrong")).is_err());
+        let loaded = load_openssh(&path, Some("correct-horse-battery")).unwrap();
+        assert!(loaded.algorithm().is_rsa());
+        assert_eq!(loaded.public_key().key_data(), key.public_key().key_data());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn list_keys_supports_ecdsa_and_non_utf8_pub_comments() {
+        let dir = temp_dir("list-variants");
+        let mut rng = UnwrapErr(SysRng);
+        let ecdsa = PrivateKey::random(
+            &mut rng,
+            Algorithm::Ecdsa {
+                curve: russh::keys::ssh_key::EcdsaCurve::NistP256,
+            },
+        )
+        .unwrap();
+        let ecdsa_pub = ecdsa.public_key().to_openssh().unwrap();
+        std::fs::write(
+            dir.join("id_ecdsa.pub"),
+            format!("{ecdsa_pub} ecdsa@test\n"),
+        )
+        .unwrap();
+
+        let ed = generate(KeyKind::Ed25519, "").unwrap();
+        let ed_pub = ed.public_key().to_openssh().unwrap();
+        let mut raw_pub = ed_pub.into_bytes();
+        raw_pub.extend_from_slice(b" user@\xff\xfe\n");
+        std::fs::write(dir.join("id_ed25519.pub"), &raw_pub).unwrap();
+
+        let listed = list_ssh_keys(&dir).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, "id_ecdsa");
+        assert_eq!(listed[0].algorithm, "ecdsa-sha2-nistp256");
+        assert_eq!(listed[0].comment, "ecdsa@test");
+        assert_eq!(listed[1].name, "id_ed25519");
+        assert_eq!(listed[1].algorithm, "ssh-ed25519");
+        assert!(listed[1].comment.contains("user@"), "{:?}", listed[1]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn private_key_non_utf8_comment_bytes_roundtrip() {
+        let dir = temp_dir("bin-comment");
+        let path = dir.join("id_ed25519");
+        let mut key = generate(KeyKind::Ed25519, "").unwrap();
+        key.set_comment(b"user@\xffhost".as_slice());
+        save_openssh(&key, &path).unwrap();
+
+        let loaded = load_openssh(&path, None).unwrap();
+        assert_eq!(loaded.comment().as_bytes(), b"user@\xffhost");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn imported_weak_rsa_policy() {
+        use russh::keys::ssh_key::private::{KeypairData, RsaKeypair};
+
+        // Generation enforces >= 2048 bits.
+        assert!(generate(KeyKind::Rsa { bits: 1024 }, "weak").is_err());
+
+        // Import follows backend (rsa 0.10 >= 1024-bit keys decode/load).
+        let dir = temp_dir("weak-rsa");
+        let path = dir.join("id_rsa_1024");
+        let mut rng = UnwrapErr(SysRng);
+        let kp = RsaKeypair::random(&mut rng, 1024).unwrap();
+        let weak = PrivateKey::new(KeypairData::Rsa(kp), "weak@import").unwrap();
+        save_openssh(&weak, &path).unwrap();
+        let loaded = load_openssh(&path, None).unwrap();
+        assert_eq!(loaded.public_key().key_data(), weak.public_key().key_data());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_openssh_restricts_new_and_existing_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("perms");
+        let new_path = dir.join("new_key");
+        let key = generate(KeyKind::Ed25519, "").unwrap();
+        save_openssh(&key, &new_path).unwrap();
+        let mode = std::fs::metadata(&new_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Pre-existing file with permissive 0o644 must be tightened to 0o600 and overwritten.
+        let existing_path = dir.join("existing_key");
+        std::fs::write(&existing_path, "old-content-that-is-longer-than-nothing").unwrap();
+        std::fs::set_permissions(&existing_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let key2 = generate(KeyKind::Ed25519, "second").unwrap();
+        save_openssh(&key2, &existing_path).unwrap();
+        let mode2 = std::fs::metadata(&existing_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode2, 0o600);
+        let loaded = load_openssh(&existing_path, None).unwrap();
+        assert_eq!(loaded.public_key().key_data(), key2.public_key().key_data());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -47,6 +47,12 @@
 - Updated dependencies to their latest compatible versions.
 - Updated the SFTP library to version 4.
 - Updated the desktop GUI toolkit (egui/eframe) to 0.38.
+- Updated the SSH library and key-parsing dependencies (russh 0.67, ssh-key 0.7),
+  adding host-key verification on rekey, rejecting unsolicited server-initiated
+  channels and legacy SHA-1 RSA user authentication by default, tightening
+  private key file permissions and known-hosts algorithm-change checks, and
+  removing large fixed Diffie-Hellman groups (15–18) from the default
+  key-exchange list.
 
 ### Removed
 
