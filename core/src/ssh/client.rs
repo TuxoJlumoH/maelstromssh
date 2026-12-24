@@ -615,13 +615,13 @@ mod tests {
         assert_eq!(echoed, payload);
 
         // Wait until the second key exchange actually completes.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while kex_count.load(Ordering::SeqCst) < 2 {
-                kex_notify.notified().await;
-            }
-        })
-        .await
-        .expect("rekey did not complete");
+        wait_notified(
+            &kex_notify,
+            std::time::Duration::from_secs(10),
+            "rekey did not complete",
+            || kex_count.load(Ordering::SeqCst) >= 2,
+        )
+        .await;
 
         // Verify post-rekey communication works on the session.
         stream.write_all(b"post-rekey").await.unwrap();
@@ -751,9 +751,30 @@ mod tests {
         }
     }
 
+    async fn wait_notified(
+        notify: &tokio::sync::Notify,
+        timeout: std::time::Duration,
+        msg: &str,
+        mut done: impl FnMut() -> bool,
+    ) {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let n = notify.notified();
+                tokio::pin!(n);
+                n.as_mut().enable();
+                if done() {
+                    break;
+                }
+                n.await;
+            }
+        })
+        .await
+        .expect(msg);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn client_handler_rejects_changed_host_key_on_rekey_without_tofu_prompt() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (dir, kh) = temp_kh_path("rekey-changed");
         let host_key_1 = generate(KeyKind::Ed25519, "").unwrap();
@@ -763,24 +784,28 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
 
         let server_task = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(socket);
+            let (mut stream, _) = listener.accept().await.unwrap();
             let server_id = b"SSH-2.0-MaelstromRekeyTest";
-            reader
-                .get_mut()
+            stream
                 .write_all(b"SSH-2.0-MaelstromRekeyTest\r\n")
                 .await
                 .unwrap();
 
-            let mut client_line = String::new();
-            reader.read_line(&mut client_line).await.unwrap();
-            let client_id = client_line
-                .trim_end_matches(['\r', '\n'])
-                .as_bytes()
-                .to_vec();
-            let stream = reader.into_inner();
+            // Read the identification line byte-by-byte so any following KEXINIT
+            // bytes that arrived in the same TCP segment remain in `stream`.
+            let mut client_id = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte).await.unwrap();
+                if byte[0] == b'\n' {
+                    break;
+                }
+                client_id.push(byte[0]);
+            }
+            while client_id.last() == Some(&b'\r') {
+                client_id.pop();
+            }
 
-            let mut stream = stream;
             let client_kex1 = read_clear_packet(&mut stream).await;
             let server_kex1 = build_test_kexinit();
             write_clear_packet(&mut stream, &server_kex1).await;
@@ -856,29 +881,40 @@ mod tests {
             disc_notify: disc_notify.clone(),
         };
 
-        let mut handle = russh::client::connect(Arc::new(cli_cfg), ("127.0.0.1", port), handler)
-            .await
-            .unwrap();
+        let timeout = std::time::Duration::from_secs(10);
+        let mut handle = tokio::time::timeout(
+            timeout,
+            russh::client::connect(Arc::new(cli_cfg), ("127.0.0.1", port), handler),
+        )
+        .await
+        .expect("client connect timed out")
+        .unwrap();
         assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
         assert_eq!(kex_count.load(Ordering::SeqCst), 1);
         assert!(matches!(
-            handle.authenticate_none("alice").await.unwrap(),
+            tokio::time::timeout(timeout, handle.authenticate_none("alice"))
+                .await
+                .expect("authenticate_none timed out")
+                .unwrap(),
             russh::client::AuthResult::Success
         ));
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !unknown_key_disconnect.load(Ordering::SeqCst) {
-                disc_notify.notified().await;
-            }
-        })
-        .await
-        .expect("client did not disconnect with UnknownKey on changed rekey host key");
+        wait_notified(
+            &disc_notify,
+            timeout,
+            "client did not disconnect with UnknownKey on changed rekey host key",
+            || unknown_key_disconnect.load(Ordering::SeqCst),
+        )
+        .await;
 
         // Rekey must have been rejected before kex_done and without another TOFU prompt.
         assert_eq!(kex_count.load(Ordering::SeqCst), 1);
         assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
 
-        server_task.await.unwrap();
+        tokio::time::timeout(timeout, server_task)
+            .await
+            .expect("rekey server task timed out")
+            .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
