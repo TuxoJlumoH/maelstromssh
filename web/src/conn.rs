@@ -211,18 +211,27 @@ enum In {
         #[serde(default)]
         identity: Option<String>,
         #[serde(default)]
+        auth: Option<crate::api::WebAuthChoice>,
+        #[serde(default)]
         jump: Option<String>,
         #[serde(default)]
         profile: Option<String>,
+        #[serde(default)]
+        forwards: Vec<crate::api::ForwardForm>,
         /// Open a serial port instead of an SSH connection.
         #[serde(default)]
         serial: Option<SerialForm>,
         /// Open a Telnet or raw TCP connection instead.
         #[serde(default)]
         tcp: Option<TcpForm>,
-        /// Save the session output in the log folder.
+        /// Save the session output in the default log folder.
         #[serde(default)]
         log: bool,
+        cols: u32,
+        rows: u32,
+    },
+    ConnectLaunch {
+        launch: String,
         cols: u32,
         rows: u32,
     },
@@ -436,7 +445,10 @@ async fn run(app: Arc<App>, socket: WebSocket) {
                 let message: Value = serde_json::from_str(&text).unwrap_or_default();
                 if let Some(id) = message.get("id").and_then(Value::as_u64) {
                     reply(&out, id, Err(format!("bad request: {e}")));
-                } else if message.get("type").and_then(Value::as_str) == Some("connect") {
+                } else if matches!(
+                    message.get("type").and_then(Value::as_str),
+                    Some("connect" | "connect_launch")
+                ) {
                     send(
                         &out,
                         json!({ "type": "closed", "reason": format!("bad request: {e}") }),
@@ -450,8 +462,10 @@ async fn run(app: Arc<App>, socket: WebSocket) {
                 target,
                 port,
                 identity,
+                auth,
                 jump,
                 profile,
+                forwards,
                 serial,
                 tcp,
                 log,
@@ -469,14 +483,17 @@ async fn run(app: Arc<App>, socket: WebSocket) {
                         let port = form.port.or(form.protocol.default_port()).unwrap_or(0);
                         Request::Direct(Target::tcp(form.protocol, form.host.trim(), port))
                     }
-                    (None, None) => Request::Args(TargetArgs {
-                        target: target.filter(|t| !t.trim().is_empty()),
-                        port,
-                        identity: identity.filter(|i| !i.trim().is_empty()).map(Into::into),
-                        profile: profile.filter(|p| !p.is_empty()),
-                        auth: None,
-                        jump: jump.map(|j| j.trim().to_string()).filter(|j| !j.is_empty()),
-                    }),
+                    (None, None) => Request::Args {
+                        args: TargetArgs {
+                            target: target.filter(|t| !t.trim().is_empty()),
+                            port,
+                            identity: identity.filter(|i| !i.trim().is_empty()).map(Into::into),
+                            profile: profile.filter(|p| !p.is_empty()),
+                            auth: auth.map(Into::into),
+                            jump: jump.map(|j| j.trim().to_string()).filter(|j| !j.is_empty()),
+                        },
+                        forwards,
+                    },
                 };
                 let prompter = Arc::new(WebPrompter {
                     out: out.clone(),
@@ -492,6 +509,30 @@ async fn run(app: Arc<App>, socket: WebSocket) {
                 session_task = Some(tokio::spawn(run_session(
                     app.clone(),
                     args,
+                    (cols, rows),
+                    prompter,
+                    tab,
+                    conn.clone(),
+                )));
+            }
+            In::ConnectLaunch { launch, cols, rows } => {
+                let (Some(input), Some(term)) = (input_rx.take(), term_tx.take()) else {
+                    continue; // already connecting
+                };
+                let prompter = Arc::new(WebPrompter {
+                    out: out.clone(),
+                    pending: pending.clone(),
+                    next: AtomicU64::new(1),
+                });
+                let tab = Tab {
+                    term,
+                    log: false,
+                    input,
+                    cancel: cancel.clone(),
+                };
+                session_task = Some(tokio::spawn(run_session(
+                    app.clone(),
+                    Request::Launch(launch),
                     (cols, rows),
                     prompter,
                     tab,
@@ -631,9 +672,14 @@ struct Tab {
 /// What the tab asked to connect to.
 enum Request {
     /// A host or profile, resolved like the CLI does.
-    Args(TargetArgs),
+    Args {
+        args: TargetArgs,
+        forwards: Vec<crate::api::ForwardForm>,
+    },
     /// A serial port or Telnet/raw host given in the dialog.
     Direct(Target),
+    /// A one-time launch spec resolved on the server from CLI flags.
+    Launch(String),
 }
 
 /// Connects, runs the shell until it exits or the tab closes, then cleans up.
@@ -654,21 +700,46 @@ async fn run_session(
     let out = prompter.out.clone();
     let closed = |reason: String| send(&out, json!({ "type": "closed", "reason": reason }));
 
-    let target = match request {
-        Request::Direct(target) => target,
-        Request::Args(args) => {
-            match tokio::task::spawn_blocking(move || args.resolve_any()).await {
+    let (target, custom_log) = match request {
+        Request::Direct(target) => (target, None),
+        Request::Args { args, forwards } => {
+            let extra_forwards = match forwards
+                .iter()
+                .filter(|f| !f.spec.trim().is_empty())
+                .map(|f| parse_forward(f.spec.trim(), f.kind))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(f) => f,
+                Err(e) => return closed(e.to_string()),
+            };
+            let mut target = match tokio::task::spawn_blocking(move || args.resolve_any()).await {
                 Ok(Ok(target)) => target,
                 Ok(Err(e)) => return closed(e.to_string()),
                 Err(e) => return closed(e.to_string()),
+            };
+            if !extra_forwards.is_empty() {
+                if target.protocol != Protocol::Ssh {
+                    return closed("port forwards need an SSH connection".into());
+                }
+                target.forwards.extend(extra_forwards);
             }
+            (target, None)
+        }
+        Request::Launch(id) => {
+            let Some(spec) = app.take_launch(&id) else {
+                return closed("The launch link has expired or was already used.".into());
+            };
+            spec.into_parts()
         }
     };
-    let log = if log {
+    let log = if custom_log.is_some() || log {
         let (label, host, port) = (target.label(), target.host.clone(), target.port);
-        match tokio::task::spawn_blocking(move || SessionLog::create_default(&label, &host, port))
-            .await
-        {
+        let opened = tokio::task::spawn_blocking(move || match custom_log {
+            Some(path) => SessionLog::create(&path, &label, &host, port),
+            None => SessionLog::create_default(&label, &host, port),
+        })
+        .await;
+        match opened {
             Ok(Ok(log)) => Some(log),
             Ok(Err(e)) => return closed(e.to_string()),
             Err(e) => return closed(e.to_string()),

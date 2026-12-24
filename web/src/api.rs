@@ -1,6 +1,8 @@
 //! Plain HTTP endpoints: the host list, saving and deleting profiles, and
 //! streaming file downloads and uploads over an open connection.
 
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,8 +17,8 @@ use maelstromssh_core::config::{
     SnippetStore, SshConfig, check_profile_name, parse_forward,
 };
 use maelstromssh_core::sftp;
-use maelstromssh_core::target::{local_user, split_target};
-use serde::Deserialize;
+use maelstromssh_core::target::{AuthChoice, local_user, split_target};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::{ReaderStream, StreamReader};
@@ -92,7 +94,7 @@ pub async fn heartbeat(State(app): State<Arc<App>>) -> StatusCode {
 }
 
 #[derive(Deserialize)]
-pub struct RedirectForm {
+pub struct FileForm {
     file: String,
 }
 
@@ -100,7 +102,7 @@ pub struct RedirectForm {
 /// created by a second `--app` launcher process.
 pub async fn app_redirect(
     State(app): State<Arc<App>>,
-    Json(form): Json<RedirectForm>,
+    Json(form): Json<FileForm>,
 ) -> ApiResult<StatusCode> {
     if !app.app_mode {
         return Err(bad_request("app mode is not active"));
@@ -108,7 +110,8 @@ pub async fn app_redirect(
     let Some(dir) = &app.runtime_dir else {
         return Err(server_error("runtime directory is not configured"));
     };
-    let path = validate_redirect_path(dir, &form.file).map_err(bad_request)?;
+    let path = validate_runtime_file(dir, &form.file, "maelstromssh-web-", ".html")
+        .map_err(bad_request)?;
     app.touch_idle();
     app.track_redirect(path.clone());
     let app_cleanup = app.clone();
@@ -119,24 +122,89 @@ pub async fn app_redirect(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn validate_redirect_path(
+const MAX_LAUNCH_FILE_BYTES: usize = 64 * 1024;
+
+/// `POST /api/app/launch`: reads a private `0600` launch-spec file created by a
+/// second `--app` launcher process and registers it as a one-time launch id.
+pub async fn app_launch(
+    State(app): State<Arc<App>>,
+    Json(form): Json<FileForm>,
+) -> ApiResult<Json<Value>> {
+    if !app.app_mode {
+        return Err(bad_request("app mode is not active"));
+    }
+    let Some(dir) = &app.runtime_dir else {
+        return Err(server_error("runtime directory is not configured"));
+    };
+    let path = validate_runtime_file(dir, &form.file, "maelstromssh-web-launch-", ".json")
+        .map_err(bad_request)?;
+    let spec: crate::launch::LaunchSpec = blocking(move || {
+        let meta = std::fs::symlink_metadata(&path).map_err(bad_request)?;
+        crate::instance::check_metadata(
+            meta.uid(),
+            meta.mode(),
+            meta.file_type().is_symlink(),
+            meta.is_file(),
+            crate::instance::current_uid(),
+        )
+        .map_err(bad_request)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(bad_request)?;
+        let mut buf = Vec::new();
+        let read_res = file
+            .take(MAX_LAUNCH_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut buf);
+        let _ = std::fs::remove_file(&path);
+        read_res.map_err(bad_request)?;
+        if buf.len() > MAX_LAUNCH_FILE_BYTES {
+            return Err(bad_request("launch file is too large"));
+        }
+        serde_json::from_slice(&buf).map_err(bad_request)
+    })
+    .await?;
+    app.touch_idle();
+    let (launch, title) = app.register_launch(spec).map_err(server_error)?;
+    Ok(Json(json!({ "launch": launch, "title": title })))
+}
+
+/// `GET /api/launch/{id}`: returns the display title for a pending one-time
+/// CLI launch id without consuming it (the WebSocket `connect_launch` consumes it).
+pub async fn launch_info(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let Some(title) = app.peek_launch_title(&id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "launch link has expired or was already used".into(),
+        ));
+    };
+    Ok(Json(json!({ "title": title })))
+}
+
+fn validate_runtime_file(
     dir: &std::path::Path,
     file: &str,
+    prefix: &str,
+    suffix: &str,
 ) -> Result<std::path::PathBuf, &'static str> {
     if file.len() > 128
-        || !file.starts_with("maelstromssh-web-")
-        || !file.ends_with(".html")
+        || !file.starts_with(prefix)
+        || !file.ends_with(suffix)
         || file.contains("..")
         || !file
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Err("invalid redirect file name");
+        return Err("invalid runtime file name");
     }
     let mut comps = std::path::Path::new(file).components();
     match (comps.next(), comps.next()) {
         (Some(std::path::Component::Normal(_)), None) => Ok(dir.join(file)),
-        _ => Err("invalid redirect file path"),
+        _ => Err("invalid runtime file path"),
     }
 }
 
@@ -189,6 +257,30 @@ fn profile_json(p: &Profile) -> Value {
     })
 }
 
+/// Authentication method choice accepted by the web JSON API and WebSocket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebAuthChoice {
+    Auto,
+    Password,
+    Key,
+    Agent,
+    #[serde(alias = "keyboard_interactive")]
+    KeyboardInteractive,
+}
+
+impl From<WebAuthChoice> for AuthChoice {
+    fn from(choice: WebAuthChoice) -> Self {
+        match choice {
+            WebAuthChoice::Auto => AuthChoice::Auto,
+            WebAuthChoice::Password => AuthChoice::Password,
+            WebAuthChoice::Key => AuthChoice::Key,
+            WebAuthChoice::Agent => AuthChoice::Agent,
+            WebAuthChoice::KeyboardInteractive => AuthChoice::KeyboardInteractive,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ProfileForm {
     name: String,
@@ -203,6 +295,8 @@ pub struct ProfileForm {
     #[serde(default)]
     port: Option<u16>,
     #[serde(default)]
+    auth: Option<WebAuthChoice>,
+    #[serde(default)]
     identity: Option<String>,
     #[serde(default)]
     jump: Option<String>,
@@ -215,8 +309,8 @@ pub struct ProfileForm {
 
 #[derive(Deserialize)]
 pub struct ForwardForm {
-    kind: ForwardKind,
-    spec: String,
+    pub kind: ForwardKind,
+    pub spec: String,
 }
 
 /// `POST /api/profiles`: create or update a profile.
@@ -238,7 +332,7 @@ pub async fn save_profile(Json(form): Json<ProfileForm>) -> ApiResult<Json<Value
             .map(|f| parse_forward(f.spec.trim(), f.kind))
             .collect::<Result<Vec<_>, _>>()
             .map_err(bad_request)?;
-        let identities = form
+        let identities: Vec<String> = form
             .identity
             .map(|i| i.trim().to_string())
             .filter(|i| !i.is_empty())
@@ -246,16 +340,26 @@ pub async fn save_profile(Json(form): Json<ProfileForm>) -> ApiResult<Json<Value
             .collect();
 
         let store = store()?;
-        // Keep settings the form does not show (terminal, a fixed auth
-        // method) when editing.
         let source = form.original.as_deref().unwrap_or(&name);
         let existing = store.load(source).ok();
-        let auth = match existing.as_ref().map(|p| &p.auth) {
-            Some(AuthMethod::Auto { .. }) | None => AuthMethod::Auto { identities },
-            Some(AuthMethod::PublicKey { .. }) if !identities.is_empty() => AuthMethod::PublicKey {
-                key_path: identities[0].clone(),
+        let auth = match form.auth {
+            Some(choice) => {
+                let choice: AuthChoice = choice.into();
+                let id_path = identities.first().map(std::path::PathBuf::from);
+                match choice {
+                    AuthChoice::Auto => AuthMethod::Auto { identities },
+                    other => other.into_method(id_path).map_err(bad_request)?,
+                }
+            }
+            None => match existing.as_ref().map(|p| &p.auth) {
+                Some(AuthMethod::Auto { .. }) | None => AuthMethod::Auto { identities },
+                Some(AuthMethod::PublicKey { .. }) if !identities.is_empty() => {
+                    AuthMethod::PublicKey {
+                        key_path: identities[0].clone(),
+                    }
+                }
+                Some(other) => other.clone(),
             },
-            Some(other) => other.clone(),
         };
         if form.original.as_deref() != Some(name.as_str()) && store.load(&name).is_ok() {
             return Err(bad_request(format!(

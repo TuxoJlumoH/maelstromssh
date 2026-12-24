@@ -414,14 +414,32 @@ A small local web server; the browser is the screen (replaces the former
 `maelstromssh-tui` terminal UI).
 
 ```
-maelstromssh-web [--port PORT] [--no-browser] [--app]
+maelstromssh-web [TARGET] [OPTIONS]
 ```
+
+| Argument / flag | Description |
+|---|---|
+| `TARGET` | Optional `user@host`, `host`, `~/.ssh/config` alias, or serial device with `--serial`. Opens in the first tab (or a new tab in a running `--app` instance). |
+| `-p, --port <PORT>` | Local HTTP listen port on `127.0.0.1` (default `8022`, or any free port if taken). |
+| `--no-browser` | Print the login link without opening a browser. |
+| `--app` | Launch as a desktop app: reuse a running `--app` instance and exit 60 seconds after its last tab closes. |
+| `--profile <NAME>` | Load a saved profile (SSH, serial, Telnet or raw TCP). |
+| `--target-port <PORT>` | Remote SSH, Telnet or raw TCP port (default `22` for SSH, `23` for Telnet; required for `--raw`). |
+| `-i, --identity <PATH>` | Private key to try first (`~` is expanded). |
+| `-J, --jump <JUMP>` | Jump host(s) (`[user@]host[:port][,...]`). |
+| `--auth <AUTH>` | Auth method (default `auto`, see §2). |
+| `--serial` | Open `TARGET` as a serial port (`-b/--baud`, `--data-bits`, `--parity`, `--stop-bits`, `--flow`). |
+| `--telnet` | Connect over Telnet. |
+| `--raw` | Open a raw TCP connection (requires `--target-port`). |
+| `-L/-R/-D <SPEC>` | Port forwards, same syntax as `connect` (SSH only, repeatable). |
+| `--log <FILE>` | Save all session output to `FILE` (or a dated file inside a folder; `&H/&P/&Y/&M/&D/&T` placeholders supported). |
 
 It listens on **127.0.0.1 only** (port 8022, or a free port if that is
 taken), prints a login link with a random token, and opens it in your
 browser as normal browser tabs until you stop it with `Ctrl-C`. The page
 remembers the token in that browser; restarting the server makes old links
-invalid, and the page then asks for the new one.
+invalid, and the page then asks for the new one. When started without a
+`TARGET` or `--profile`, it opens on the welcome screen.
 
 - **Optional app mode (`--app`)**: `maelstromssh-web --app` (also launched
   from the **MaelstromSSH Web** desktop menu entry) is opt-in for desktop
@@ -433,31 +451,45 @@ invalid, and the page then asks for the new one.
   never auto-exits.
 
 - **Connect**: *New connection* (`user@host` or an ssh_config alias, optional
-  port and key file), a saved profile, or a `~/.ssh/config` alias from the
-  sidebar. Each connection is a tab. Login prompts (passphrase, password,
-  2FA, unknown host key) appear as dialogs.
-- **Serial ports**: choose *Serial* in *New connection* or in a profile.
-  The device field suggests the ports found on this machine; set speed,
-  data bits, parity, stop bits and flow control. Serial tabs have a
-  *Send break* button instead of Files and Port forwards.
-- **Telnet and raw TCP**: choose *Telnet* or *Raw* and enter the host and
-  port (Telnet defaults to 23). Telnet tabs have *Send break*; neither has
-  Files or Port forwards.
-- **Terminal**: `xterm.js`, resized with the window. Closed connections show a
-  *Reconnect* button.
+  port, key file, auth method, jump host, and initial `-L`/`-R`/`-D`
+  forwards), a saved profile, or a `~/.ssh/config` alias from the sidebar.
+  Each connection is a tab. Login prompts (passphrase, password, 2FA,
+  unknown host key) appear as dialogs, and closing a live tab asks for
+  confirmation. On narrow windows, the `☰` button in the tab bar opens the
+  sidebar.
+- **Serial ports**: choose *Serial* in *New connection* or in a profile, or
+  pass `--serial` on the command line. The device field suggests the ports
+  found on this machine; set speed, data bits, parity, stop bits and flow
+  control. Serial tabs have a *Send break* button instead of Files and Port
+  forwards.
+- **Telnet and raw TCP**: choose *Telnet* or *Raw* (or pass `--telnet` /
+  `--raw`) and enter the host and port (Telnet defaults to 23). Telnet tabs
+  have *Send break*; neither has Files or Port forwards.
+- **Terminal & shortcuts**: `xterm.js`, resized with the window. Closed
+  connections show a *Reconnect* button. `Ctrl+Shift+C` copies the active
+  terminal selection, and `Ctrl+Alt+S` opens the searchable snippet picker.
 - **Session logs**: tick *Save a log of the session output* in *New
-  connection*. The output goes to `~/.local/share/maelstromssh/logs/`
-  (`HOST-YYYYMMDD-HHMMSS.log`, mode 600); the tab shows *Logging*, with the
-  file's path when you hover over it.
-- **Files**: browse, upload (button or drag and drop), download, rename,
-  delete, new folder. Transfers stream over the same SSH connection.
-- **Port forwards**: add `-L`/`-R`/`-D` forwards (same syntax as the CLI) and
-  stop them while connected. A profile's forwards start on connect.
-- **Profiles**: `+` creates one (SSH or serial), the ✎ button edits or
-  deletes one. Forwards are entered one per line, e.g. `-L 8080:localhost:80`.
+  connection* to log into `~/.local/share/maelstromssh/logs/`
+  (`HOST-YYYYMMDD-HHMMSS.log`, mode 600), or pass `--log <FILE>` on the
+  command line for a custom path; the tab shows *Logging*, with the file's
+  path when you hover over it.
+- **Files**: browse, upload (button or drag and drop, showing bytes/percentage/speed
+  and a per-file `×` cancel button), download, rename, delete, new folder.
+  Transfers stream over the same SSH connection. SFTP transfer resume is not
+  supported in the browser (browser limitation — browsers cannot read or
+  append to arbitrary local file paths; use `maelstromssh sftp` or
+  `maelstromssh-gui` when you need resume).
+- **Port forwards**: add `-L`/`-R`/`-D` forwards on connect or while
+  connected, and stop them while connected. A profile's forwards start on
+  connect.
+- **Profiles**: `+` creates one (SSH, serial, Telnet or raw, including auth
+  method and forwards), the ✎ button edits or deletes one. Forwards are
+  entered one per line, e.g. `-L 8080:localhost:80`.
 - **Snippets**: saved commands in the sidebar (`~/.config/maelstromssh/snippets.toml`).
   Clicking one pastes it into the active terminal, or runs it if *Run
-  immediately* is ticked.
+  immediately* is ticked. Press `Ctrl+Alt+S` or click *Snippets…* in the
+  toolbar to filter and send a snippet with the keyboard (`↑`/`↓`, `Enter`,
+  `Esc`).
 - **SSH keys** and **Known hosts** (sidebar footer): list the public keys in
   `~/.ssh`, generate a new Ed25519 or RSA keypair, and view or remove trusted
   server fingerprints.

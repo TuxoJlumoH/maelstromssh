@@ -48,7 +48,9 @@
   </aside>
 
   <main id="main">
-    <nav id="tabs" role="tablist"></nav>
+    <nav id="tabs" role="tablist">
+      <button id="toggle-sidebar" class="icon sidebar-toggle" title="Hosts &amp; profiles" aria-label="Toggle sidebar" aria-expanded="false">☰</button>
+    </nav>
     <div id="views">
       <div id="welcome" class="welcome">
         <img src="/assets/icon.svg" alt="" width="72" height="72">
@@ -64,7 +66,8 @@
       <div class="toolbar">
         <span class="status"><span class="dot"></span><span class="status-text"></span><span class="log-badge" hidden>Logging</span></span>
         <div class="toolbar-buttons">
-          <button class="send-break" hidden disabled title="Send a serial break signal">Send break</button>
+          <button class="open-snippets" title="Command snippets (Ctrl+Alt+S)">Snippets…</button>
+          <button class="send-break" hidden disabled title="Send a break signal">Send break</button>
           <button class="toggle-files" disabled>Files</button>
           <button class="toggle-forwards" disabled>Port forwards</button>
         </div>
@@ -136,7 +139,17 @@
           <label>Port <input name="port" type="number" min="1" max="65535" placeholder="22"></label>
           <label class="grow">Key file <input name="identity" list="ssh-keys" placeholder="optional, e.g. ~/.ssh/id_ed25519" spellcheck="false"></label>
         </div>
+        <label>Auth method
+          <select name="auth">
+            <option value="auto">Auto (agent, keys, password)</option>
+            <option value="password">Password</option>
+            <option value="key">Key file only</option>
+            <option value="agent">ssh-agent only</option>
+            <option value="keyboard-interactive">Keyboard-interactive</option>
+          </select>
+        </label>
         <label>Jump host (-J) <input name="jump" placeholder="optional, e.g. user@bastion:22" spellcheck="false" autocomplete="off"></label>
+        <label>Port forwards, one per line <textarea name="forwards" rows="2" spellcheck="false" placeholder="-L 8080:localhost:80&#10;-D 1080"></textarea></label>
         <p class="muted small">Logs in like OpenSSH: ssh-agent, your ~/.ssh keys, then password or 2FA.</p>
       </div>
       <div class="serial-only">
@@ -159,6 +172,7 @@
       </div>
       <label class="check"><input type="checkbox" name="log"> Save a log of the session output</label>
 
+      <p class="error small" hidden></p>
       <div class="buttons">
         <button value="ok" class="primary">Connect</button>
         <button value="cancel" formnovalidate>Cancel</button>
@@ -182,6 +196,15 @@
           <label>Port <input name="port" type="number" min="1" max="65535" placeholder="22"></label>
           <label class="grow">Key file <input name="identity" list="ssh-keys" placeholder="optional" spellcheck="false"></label>
         </div>
+        <label>Auth method
+          <select name="auth">
+            <option value="auto">Auto (agent, keys, password)</option>
+            <option value="password">Password</option>
+            <option value="key">Key file only</option>
+            <option value="agent">ssh-agent only</option>
+            <option value="keyboard-interactive">Keyboard-interactive</option>
+          </select>
+        </label>
         <label>Jump host (-J) <input name="jump" placeholder="optional, e.g. user@bastion:22" spellcheck="false" autocomplete="off"></label>
         <label>Port forwards, one per line <textarea name="forwards" rows="3" spellcheck="false" placeholder="-L 8080:localhost:80&#10;-D 1080"></textarea></label>
       </div>
@@ -281,6 +304,19 @@
       <p id="known-hosts-error" class="error small" hidden></p>
       <div class="buttons">
         <button value="close">Close</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="snippet-picker-dialog">
+    <form method="dialog" class="dialog-form">
+      <h2>Snippets</h2>
+      <input name="filter" type="search" placeholder="Filter snippets…" autocomplete="off" spellcheck="false" aria-label="Filter snippets">
+      <ul id="snippet-picker-list" class="snippet-picker-list" role="listbox"></ul>
+      <p id="snippet-picker-empty" class="muted small" hidden></p>
+      <p class="muted small">↑/↓ to choose, Enter to send, Esc to close.</p>
+      <div class="buttons">
+        <button value="cancel">Close</button>
       </div>
     </form>
   </dialog>

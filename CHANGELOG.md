@@ -11,6 +11,15 @@
 - Browser UI: optional app mode (`--app`) with a menu entry; reuses a running
   instance and quits after its last tab is closed. Without `--app`,
   behaviour is unchanged.
+- Browser UI: launch directly into a target or profile from the command line
+  (`maelstromssh-web [TARGET]`, `--profile`, `--target-port`, `-i`, `-J`,
+  `--auth`, `--serial`, `--telnet`, `--raw`, `-L`/`-R`/`-D`, `--log`).
+- Browser UI: authentication method selection in the connect and profile
+  dialogs, initial `-L`/`-R`/`-D` forwards in the connect dialog, per-file
+  upload progress/speed and cancel button, searchable snippet picker
+  (`Ctrl+Alt+S` and *Snippets…* button), `Ctrl+Shift+C` copy selection,
+  confirmation before closing a live tab, and a sidebar toggle on narrow
+  windows.
 
 ### Changed
 

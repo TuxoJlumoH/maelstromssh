@@ -27,12 +27,13 @@ function el(tag, props = {}, ...children) {
 // port, can read. It goes with every request as a header; there is no
 // cookie, because browsers send cookies to every port on 127.0.0.1.
 const TOKEN_KEY = "maelstromssh-token";
+let pendingLaunch = null;
 {
-  const match = location.hash.match(/token=([0-9a-f]+)/);
-  if (match) {
-    localStorage.setItem(TOKEN_KEY, match[1]);
-    history.replaceState(null, "", "/");
-  }
+  const tokenMatch = location.hash.match(/token=([0-9a-f]+)/);
+  if (tokenMatch) localStorage.setItem(TOKEN_KEY, tokenMatch[1]);
+  const launchMatch = location.hash.match(/launch=([0-9a-f]+)/);
+  if (launchMatch) pendingLaunch = launchMatch[1];
+  if (tokenMatch || launchMatch) history.replaceState(null, "", "/");
 }
 const token = () => localStorage.getItem(TOKEN_KEY) || "";
 
@@ -238,6 +239,7 @@ class Tab {
     this.forwardsButton = $(".toggle-forwards", this.view);
     this.breakButton = $(".send-break", this.view);
     this.breakButton.addEventListener("click", () => this.sendBreak());
+    $(".open-snippets", this.view).addEventListener("click", () => openSnippetPicker());
     if (target.serial || target.tcp) {
       this.filesButton.hidden = true;
       this.forwardsButton.hidden = true;
@@ -256,6 +258,19 @@ class Tab {
     this.fit = new FitAddon.FitAddon();
     this.term.loadAddon(this.fit);
     this.term.open($(".terminal", this.view));
+    this.term.attachCustomKeyEventHandler((e) => {
+      if (e.type === "keydown" && e.ctrlKey && e.shiftKey && !e.altKey
+        && (e.key === "C" || e.key === "c") && this.term.hasSelection()) {
+        e.preventDefault();
+        navigator.clipboard?.writeText(this.term.getSelection()).catch(() => {});
+        return false;
+      }
+      // Let Ctrl+Alt+S open the snippet picker instead of reaching the shell.
+      if (e.ctrlKey && e.altKey && !e.shiftKey && (e.key === "s" || e.key === "S")) {
+        return false;
+      }
+      return true;
+    });
     this.term.onData((data) => this.sendBytes(encoder.encode(data)));
     this.term.onBinary((data) => this.sendBytes(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff)));
     this.term.onResize(({ cols, rows }) => this.sendJson({ type: "resize", cols, rows }));
@@ -320,7 +335,11 @@ class Tab {
     ws.binaryType = "arraybuffer";
     this.ws = ws;
     ws.onopen = () => {
-      this.sendJson({ type: "connect", ...this.target, cols: this.term.cols, rows: this.term.rows });
+      if (this.target.launch) {
+        this.sendJson({ type: "connect_launch", launch: this.target.launch, cols: this.term.cols, rows: this.term.rows });
+      } else {
+        this.sendJson({ type: "connect", ...this.target, cols: this.term.cols, rows: this.term.rows });
+      }
     };
     ws.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) {
@@ -462,10 +481,11 @@ class Tab {
     this.renderForwards([]); // the server stops them with the connection
     cancelQuestions(this);
     $(".closed-banner", this.view)?.remove();
+    const canReconnect = !serverLost && !this.target.launch;
     const banner = el("div", { class: "closed-banner" },
       el("span", { class: "text", text: reason }),
       reason.includes("known_hosts") ? el("button", { onclick: () => openKnownHosts() }, "Known hosts…") : null,
-      serverLost ? null : el("button", { class: "primary", onclick: () => this.reconnect() }, "Reconnect"),
+      canReconnect ? el("button", { class: "primary", onclick: () => this.reconnect() }, "Reconnect") : null,
       el("button", { onclick: () => this.close() }, "Close tab"));
     $(".terminal-wrap", this.view).append(banner);
     if (this.ws) this.ws.close();
@@ -476,7 +496,20 @@ class Tab {
     this.connect();
   }
 
-  close() {
+  async close() {
+    if (this.closing) return;
+    if (this.live) {
+      const ok = await ask({
+        owner: this,
+        title: "Close connection?",
+        message: `Disconnect ${this.title}?`,
+        ok: "Disconnect",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    if (this.closing) return;
+    this.closing = true;
     cancelQuestions(this);
     this.abortUploads();
     const ws = this.ws;
@@ -487,7 +520,7 @@ class Tab {
     this.view.remove();
     this.button.remove();
     const index = tabs.indexOf(this);
-    tabs.splice(index, 1);
+    if (index !== -1) tabs.splice(index, 1);
     if (selected === this) select(tabs[Math.min(index, tabs.length - 1)] || null);
   }
 
@@ -652,22 +685,35 @@ class Tab {
 
   upload(file, path) {
     const progress = el("progress", { max: "100", value: "0" });
-    const label = el("span", { text: `Uploading ${file.name} (${formatSize(file.size)})` });
-    const row = el("div", { class: "transfer" }, label, progress);
+    const label = el("span", { text: `Uploading ${file.name} (0 B / ${formatSize(file.size)})` });
+    const cancelBtn = el("button", {
+      class: "icon",
+      title: "Cancel upload",
+      "aria-label": `Cancel ${file.name}`,
+    }, "×");
+    const barRow = el("div", { class: "transfer-bar" }, progress, cancelBtn);
+    const row = el("div", { class: "transfer" }, label, barRow);
     this.transfers.append(row);
     return new Promise((resolve) => {
       const xhr = new XMLHttpRequest();
+      const startedAt = performance.now();
+      cancelBtn.addEventListener("click", () => xhr.abort());
       this.uploads.add(xhr);
       xhr.onloadend = () => this.uploads.delete(xhr);
       xhr.open("PUT", `/api/conn/${this.conn}/upload?path=${encodeURIComponent(path)}`);
       xhr.setRequestHeader("Authorization", `Bearer ${token()}`);
       xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable) progress.value = (100 * e.loaded) / e.total;
+        if (!e.lengthComputable) return;
+        const pct = e.total > 0 ? Math.round((100 * e.loaded) / e.total) : 0;
+        progress.value = pct;
+        const elapsed = (performance.now() - startedAt) / 1000;
+        const speed = elapsed > 0.2 ? ` · ${formatSize(Math.round(e.loaded / elapsed))}/s` : "";
+        label.textContent = `Uploading ${file.name} — ${formatSize(e.loaded)} / ${formatSize(e.total)} (${pct}%)${speed}`;
       };
       const fail = (message) => {
         row.classList.add("failed");
         label.textContent = `${file.name}: ${message}`;
-        progress.remove();
+        barRow.remove();
         row.append(el("button", { class: "icon", "aria-label": "Dismiss", onclick: () => row.remove() }, "×"));
         resolve();
       };
@@ -816,7 +862,7 @@ async function loadHosts() {
   profiles = data.profiles;
   $("#profiles").replaceChildren(...profiles.map((p) => el("li", {},
     el("button", { class: "host", title: `Connect to ${p.name}`,
-      onclick: () => new Tab(p.name, { profile: p.name }) },
+      onclick: () => { setSidebarOpen(false); new Tab(p.name, { profile: p.name }); } },
       el("span", { text: p.name }),
       el("span", { class: "sub", text: profileSummary(p) })),
     el("button", { class: "edit icon", title: "Edit", "aria-label": `Edit ${p.name}`,
@@ -824,9 +870,23 @@ async function loadHosts() {
   $("#no-profiles").hidden = profiles.length > 0;
   $("#aliases").replaceChildren(...data.aliases.map((alias) => el("li", {},
     el("button", { class: "host", title: `Connect to ${alias}`,
-      onclick: () => new Tab(alias, { target: alias }) }, el("span", { text: alias })))));
+      onclick: () => { setSidebarOpen(false); new Tab(alias, { target: alias }); } }, el("span", { text: alias })))));
   $("#no-aliases").hidden = data.aliases.length > 0;
   showHostErrors(data.errors);
+  if (pendingLaunch && token()) {
+    const id = pendingLaunch;
+    pendingLaunch = null;
+    startLaunch(id);
+  }
+}
+
+async function startLaunch(id) {
+  try {
+    const info = await api("GET", `/api/launch/${encodeURIComponent(id)}`);
+    new Tab(info.title, { launch: id });
+  } catch (e) {
+    showHostErrors([`Could not start connection: ${e.message}`]);
+  }
 }
 
 function profileSummary(p) {
@@ -931,34 +991,63 @@ function setProtocol(form, protocol) {
 const connectDialog = $("#connect-dialog");
 
 function openConnect() {
+  setSidebarOpen(false);
   const form = $("form", connectDialog);
   form.reset();
+  $(".error", connectDialog).hidden = true;
   showProtocol(form);
   connectDialog.showModal();
 }
 
-connectDialog.addEventListener("close", () => {
-  if (connectDialog.returnValue !== "ok") return;
-  const form = $("form", connectDialog);
+$("form", connectDialog).addEventListener("submit", (e) => {
+  const action = e.submitter && e.submitter.value;
+  if (action === "cancel") return;
+  e.preventDefault();
+  const form = e.target;
+  const error = $(".error", connectDialog);
+  error.hidden = true;
   const log = form.log.checked || undefined;
   if (protocolOf(form) === "serial") {
     const serial = serialSettings(form);
     if (!serial.device) return;
+    connectDialog.close();
     new Tab(serial.device.replace(/^\/dev\//, ""), { serial, log });
     return;
   }
   if (protocolOf(form) !== "ssh") {
     const tcp = tcpSettings(form);
     if (!tcp.host) return;
+    connectDialog.close();
     new Tab(tcp.port ? `${tcp.host}:${tcp.port}` : tcp.host, { tcp, log });
     return;
   }
   const target = form.target.value.trim();
   if (!target) return;
   const port = form.port.value ? Number(form.port.value) : undefined;
+  const auth = form.auth.value !== "auto" ? form.auth.value : undefined;
   const identity = form.identity.value.trim() || undefined;
   const jump = form.jump.value.trim() || undefined;
-  new Tab(port ? `${target}:${port}` : target, { target, port, identity, jump, log });
+  let forwards;
+  try {
+    if (auth === "key" && !identity) {
+      throw new Error("Key file auth requires a key file path.");
+    }
+    forwards = parseForwardLines(form.forwards.value);
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+    return;
+  }
+  connectDialog.close();
+  new Tab(port ? `${target}:${port}` : target, {
+    target,
+    port,
+    auth,
+    identity,
+    jump,
+    forwards: forwards.length ? forwards : undefined,
+    log,
+  });
 });
 
 // Profile dialog
@@ -988,6 +1077,7 @@ function editProfile(profile) {
     form.name.value = profile.name;
     form.target.value = `${profile.user}@${profile.host}`;
     form.port.value = profile.port !== 22 ? profile.port : "";
+    form.auth.value = profile.auth || "auto";
     form.identity.value = profile.identity || "";
     form.jump.value = profile.jump || "";
     form.forwards.value = profile.forwards.map((f) => `${FLAGS[f.kind]} ${f.spec}`).join("\n");
@@ -1042,6 +1132,7 @@ $("form", profileDialog).addEventListener("submit", async (e) => {
         name: form.name.value.trim(),
         target: form.target.value.trim(),
         port: form.port.value ? Number(form.port.value) : null,
+        auth: form.auth.value,
         identity: form.identity.value.trim() || null,
         jump: form.jump.value.trim() || null,
         forwards: parseForwardLines(form.forwards.value),
@@ -1165,18 +1256,30 @@ function openSshKeys() {
 // Command snippets
 
 const snippetDialog = $("#snippet-dialog");
+const snippetPickerDialog = $("#snippet-picker-dialog");
+const snippetPickerList = $("#snippet-picker-list");
+const snippetPickerFilter = $('input[name="filter"]', snippetPickerDialog);
+const snippetPickerEmpty = $("#snippet-picker-empty");
+let snippets = [];
+let filteredSnippets = [];
+let pickerIndex = 0;
 let editingSnippet = null;
 
+function sendSnippet(s) {
+  if (!s || !selected?.live) return;
+  selected.sendBytes(encoder.encode(s.command + (s.run ? "\r" : "")));
+  selected.term.focus();
+}
+
 function renderSnippets(list) {
+  snippets = list;
   $("#snippets").replaceChildren(...list.map((s) => el("li", {},
     el("button", {
       class: "host",
       title: s.run ? `Run: ${s.command}` : `Paste: ${s.command}`,
       onclick: () => {
-        if (selected?.live) {
-          selected.sendBytes(encoder.encode(s.command + (s.run ? "\r" : "")));
-          selected.term.focus();
-        }
+        setSidebarOpen(false);
+        sendSnippet(s);
       },
     },
       el("span", { text: s.name }),
@@ -1189,6 +1292,82 @@ function renderSnippets(list) {
     }, "✎"))));
   $("#no-snippets").hidden = list.length > 0;
 }
+
+function renderSnippetPicker() {
+  const query = snippetPickerFilter.value.trim().toLowerCase();
+  filteredSnippets = snippets.filter((s) =>
+    !query || s.name.toLowerCase().includes(query) || s.command.toLowerCase().includes(query));
+  if (pickerIndex >= filteredSnippets.length) pickerIndex = Math.max(0, filteredSnippets.length - 1);
+  snippetPickerList.replaceChildren(...filteredSnippets.map((s, idx) =>
+    el("li", {}, el("button", {
+      type: "button",
+      role: "option",
+      "aria-selected": String(idx === pickerIndex),
+      onclick: () => {
+        snippetPickerDialog.close();
+        sendSnippet(s);
+      },
+    },
+      el("div", { class: "picker-head" },
+        el("span", { text: s.name }),
+        s.run ? el("span", { class: "badge", text: "run" }) : null),
+      el("span", { class: "sub", text: s.command })))));
+  const selectedBtn = snippetPickerList.querySelector('button[aria-selected="true"]');
+  selectedBtn?.scrollIntoView({ block: "nearest" });
+  if (snippets.length === 0) {
+    snippetPickerEmpty.textContent = "No saved snippets yet. Add one from the sidebar.";
+    snippetPickerEmpty.hidden = false;
+  } else if (filteredSnippets.length === 0) {
+    snippetPickerEmpty.textContent = "No matching snippets.";
+    snippetPickerEmpty.hidden = false;
+  } else if (!selected?.live) {
+    snippetPickerEmpty.textContent = "Open and connect a tab first to send a snippet.";
+    snippetPickerEmpty.hidden = false;
+  } else {
+    snippetPickerEmpty.hidden = true;
+  }
+}
+
+function openSnippetPicker() {
+  setSidebarOpen(false);
+  snippetPickerFilter.value = "";
+  pickerIndex = 0;
+  renderSnippetPicker();
+  snippetPickerDialog.showModal();
+  snippetPickerFilter.focus();
+}
+
+snippetPickerFilter.addEventListener("input", () => {
+  pickerIndex = 0;
+  renderSnippetPicker();
+});
+
+snippetPickerDialog.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    if (filteredSnippets.length) {
+      pickerIndex = (pickerIndex + 1) % filteredSnippets.length;
+      renderSnippetPicker();
+    }
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    if (filteredSnippets.length) {
+      pickerIndex = (pickerIndex - 1 + filteredSnippets.length) % filteredSnippets.length;
+      renderSnippetPicker();
+    }
+  } else if (e.key === "Enter" && document.activeElement === snippetPickerFilter) {
+    e.preventDefault();
+    const chosen = filteredSnippets[pickerIndex];
+    if (chosen) {
+      snippetPickerDialog.close();
+      sendSnippet(chosen);
+    }
+  }
+});
+
+snippetPickerDialog.addEventListener("close", () => {
+  if (selected?.live) selected.term.focus();
+});
 
 async function loadSnippets() {
   try {
@@ -1248,13 +1427,46 @@ $("form", snippetDialog).addEventListener("submit", async (e) => {
 });
 
 // ---------------------------------------------------------------------------
+// Narrow-window sidebar toggle and keyboard shortcuts
+
+const sidebar = $("#sidebar");
+const sidebarToggle = $("#toggle-sidebar");
+
+function setSidebarOpen(open) {
+  sidebar.classList.toggle("sidebar-open", open);
+  sidebarToggle.setAttribute("aria-expanded", String(open));
+}
+
+sidebarToggle.addEventListener("click", (e) => {
+  e.stopPropagation();
+  setSidebarOpen(!sidebar.classList.contains("sidebar-open"));
+});
+
+document.addEventListener("click", (e) => {
+  if (sidebar.classList.contains("sidebar-open")
+    && !sidebar.contains(e.target) && e.target !== sidebarToggle) {
+    setSidebarOpen(false);
+  }
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && sidebar.classList.contains("sidebar-open")) {
+    setSidebarOpen(false);
+    return;
+  }
+  if (document.querySelector("dialog[open]")) return;
+  if (e.ctrlKey && e.altKey && !e.shiftKey && (e.key === "s" || e.key === "S")) {
+    e.preventDefault();
+    openSnippetPicker();
+  }
+});
 
 $("#new-connection").addEventListener("click", openConnect);
 $("#welcome-connect").addEventListener("click", openConnect);
-$("#new-profile").addEventListener("click", () => editProfile(null));
-$("#new-snippet").addEventListener("click", () => editSnippet(null));
-$("#ssh-keys-btn").addEventListener("click", openSshKeys);
-$("#known-hosts-btn").addEventListener("click", openKnownHosts);
+$("#new-profile").addEventListener("click", () => { setSidebarOpen(false); editProfile(null); });
+$("#new-snippet").addEventListener("click", () => { setSidebarOpen(false); editSnippet(null); });
+$("#ssh-keys-btn").addEventListener("click", () => { setSidebarOpen(false); openSshKeys(); });
+$("#known-hosts-btn").addEventListener("click", () => { setSidebarOpen(false); openKnownHosts(); });
 window.addEventListener("beforeunload", (e) => {
   if (tabs.some((t) => t.live)) e.preventDefault();
 });

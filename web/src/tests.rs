@@ -543,6 +543,73 @@ async fn profiles_and_hosts() {
     let (status, hosts) = json_of(call(Method::GET, "/api/hosts", None).await.unwrap()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(hosts["errors"].as_array().unwrap().len(), 1, "{hosts}");
+    let _ = std::fs::remove_file(profiles_dir.join("broken.toml"));
+
+    // Explicit auth method selection in POST /api/profiles.
+    for (auth_in, auth_out) in [
+        ("password", "password"),
+        ("agent", "agent"),
+        ("keyboard_interactive", "keyboard-interactive"),
+        ("keyboard-interactive", "keyboard-interactive"),
+    ] {
+        let form = json!({
+            "name": "authbox",
+            "target": "me@example.com",
+            "auth": auth_in,
+            "original": "authbox",
+        });
+        let (status, saved) = json_of(
+            call(Method::POST, "/api/profiles", Some(form))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{auth_in}: {saved}");
+        assert_eq!(saved["auth"], auth_out, "{auth_in}");
+    }
+    // `key` requires an identity file.
+    let (status, err) = json_of(
+        call(
+            Method::POST,
+            "/api/profiles",
+            Some(json!({
+                "name": "authbox",
+                "target": "me@example.com",
+                "auth": "key",
+                "original": "authbox",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+
+    let (status, saved) = json_of(
+        call(
+            Method::POST,
+            "/api/profiles",
+            Some(json!({
+                "name": "authbox",
+                "target": "me@example.com",
+                "auth": "key",
+                "identity": "~/.ssh/id_test",
+                "original": "authbox",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["auth"], "key");
+    assert_eq!(saved["identity"], "~/.ssh/id_test");
+    let (_, hosts) = json_of(call(Method::GET, "/api/hosts", None).await.unwrap()).await;
+    assert_eq!(hosts["profiles"][0]["auth"], "key", "{hosts}");
+    let r = call(Method::DELETE, "/api/profiles/authbox", None)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]
@@ -597,8 +664,10 @@ async fn ping_and_heartbeat_require_token_and_origin() {
 
     for (method, uri) in [
         (Method::GET, "/api/ping"),
+        (Method::GET, "/api/launch/some-id"),
         (Method::POST, "/api/heartbeat"),
         (Method::POST, "/api/app/redirect"),
+        (Method::POST, "/api/app/launch"),
     ] {
         for auth in [None, Some(wrong.as_str())] {
             let mut headers = vec![("origin", ORIGIN)];
@@ -618,6 +687,10 @@ async fn ping_and_heartbeat_require_token_and_origin() {
         (
             "/api/app/redirect",
             r#"{"file":"maelstromssh-web-8022-1.html"}"#,
+        ),
+        (
+            "/api/app/launch",
+            r#"{"file":"maelstromssh-web-launch-1-abc.json"}"#,
         ),
     ] {
         for origin in [None, Some("http://evil.example")] {
@@ -719,4 +792,286 @@ async fn app_mode_ping_and_heartbeat_work() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn pending_launch_is_one_time_and_exposed_via_api() {
+    let app = app();
+    let b = bearer();
+    let spec = crate::launch::LaunchSpec::from_target(
+        maelstromssh_core::target::Target::tcp(
+            maelstromssh_core::config::Protocol::Telnet,
+            "switch.lan",
+            23,
+        ),
+        Some(std::path::PathBuf::from("/tmp/session.log")),
+    );
+    let (id, title) = app.register_launch(spec).unwrap();
+    assert_eq!(title, "telnet switch.lan:23");
+
+    let r = router(app.clone())
+        .oneshot(request(
+            Method::GET,
+            &format!("/api/launch/{id}"),
+            &[("authorization", &b)],
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let info: Value = serde_json::from_str(&text(r).await).unwrap();
+    assert_eq!(info["title"], "telnet switch.lan:23");
+
+    // Consuming the launch works once and removes it.
+    let taken = app.take_launch(&id).unwrap();
+    assert_eq!(taken.host, "switch.lan");
+    assert_eq!(
+        taken.log.as_deref(),
+        Some(std::path::Path::new("/tmp/session.log"))
+    );
+    assert!(app.take_launch(&id).is_none());
+
+    let r = router(app)
+        .oneshot(request(
+            Method::GET,
+            &format!("/api/launch/{id}"),
+            &[("authorization", &b)],
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn app_launch_validates_file_and_registers_launch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::new(PORT, "a".repeat(64), true, Some(dir.path().to_path_buf()));
+    let b = bearer();
+
+    for bad in [
+        "../foo.json",
+        "foo.json",
+        "maelstromssh-web-launch-1/2.json",
+        "maelstromssh-web-1.html",
+    ] {
+        let r = router(app.clone())
+            .oneshot(request(
+                Method::POST,
+                "/api/app/launch",
+                &[
+                    ("authorization", &b),
+                    ("origin", ORIGIN),
+                    ("content-type", "application/json"),
+                ],
+                Body::from(json!({ "file": bad }).to_string()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    // Reject 0644 files.
+    let spec = crate::launch::LaunchSpec::from_target(
+        maelstromssh_core::target::Target::tcp(
+            maelstromssh_core::config::Protocol::Raw,
+            "10.0.0.2",
+            4001,
+        ),
+        None,
+    );
+    let bad_file = dir.path().join("maelstromssh-web-launch-bad.json");
+    std::fs::write(&bad_file, serde_json::to_vec(&spec).unwrap()).unwrap();
+    std::fs::set_permissions(&bad_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let r = router(app.clone())
+        .oneshot(request(
+            Method::POST,
+            "/api/app/launch",
+            &[
+                ("authorization", &b),
+                ("origin", ORIGIN),
+                ("content-type", "application/json"),
+            ],
+            Body::from(r#"{"file":"maelstromssh-web-launch-bad.json"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // Valid 0600 file succeeds and is deleted after registration.
+    let good_file = dir.path().join("maelstromssh-web-launch-good.json");
+    std::fs::write(&good_file, serde_json::to_vec(&spec).unwrap()).unwrap();
+    std::fs::set_permissions(&good_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let r = router(app.clone())
+        .oneshot(request(
+            Method::POST,
+            "/api/app/launch",
+            &[
+                ("authorization", &b),
+                ("origin", ORIGIN),
+                ("content-type", "application/json"),
+            ],
+            Body::from(r#"{"file":"maelstromssh-web-launch-good.json"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = serde_json::from_str(&text(r).await).unwrap();
+    let id = body["launch"].as_str().unwrap();
+    assert_eq!(body["title"], "raw 10.0.0.2:4001");
+    assert!(!good_file.exists());
+    assert!(app.take_launch(id).is_some());
+}
+
+#[test]
+fn cli_resolve_launch_spec() {
+    use maelstromssh_core::config::{
+        AuthMethod, ForwardKind, Parity, Profile, ProfileStore, Protocol, SshConfig,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::new(dir.path());
+    store
+        .save(&Profile {
+            name: "prod".into(),
+            host: "10.0.0.9".into(),
+            port: 2222,
+            user: "deploy".into(),
+            ..Profile::new("prod")
+        })
+        .unwrap();
+    let ssh_config = SshConfig::default();
+
+    // No connection args -> None (preserves default welcome-screen startup).
+    let args = Args::try_parse_from(["maelstromssh-web"]).unwrap();
+    assert!(
+        crate::launch::resolve_launch_spec_with(&args, &store, &ssh_config)
+            .unwrap()
+            .is_none()
+    );
+
+    // SSH target with remote port, jump host, auth, forwards, and custom log.
+    let args = Args::try_parse_from([
+        "maelstromssh-web",
+        "alice@example.com",
+        "--target-port",
+        "2200",
+        "-J",
+        "bastion",
+        "--auth",
+        "password",
+        "-L",
+        "8080:localhost:80",
+        "-D",
+        "1080",
+        "--log",
+        "/tmp/out.log",
+    ])
+    .unwrap();
+    let spec = crate::launch::resolve_launch_spec_with(&args, &store, &ssh_config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(spec.protocol, Protocol::Ssh);
+    assert_eq!(spec.user, "alice");
+    assert_eq!(spec.host, "example.com");
+    assert_eq!(spec.port, 2200);
+    assert!(matches!(spec.auth, AuthMethod::Password));
+    assert_eq!(spec.jump.len(), 1);
+    assert_eq!(spec.jump[0].host, "bastion");
+    assert_eq!(spec.forwards.len(), 2);
+    assert_eq!(spec.forwards[0].kind, ForwardKind::Local);
+    assert_eq!(spec.forwards[1].kind, ForwardKind::Dynamic);
+    assert_eq!(
+        spec.log.as_deref(),
+        Some(std::path::Path::new("/tmp/out.log"))
+    );
+
+    // Profile launch.
+    let args = Args::try_parse_from(["maelstromssh-web", "--profile", "prod"]).unwrap();
+    let spec = crate::launch::resolve_launch_spec_with(&args, &store, &ssh_config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(spec.host, "10.0.0.9");
+    assert_eq!(spec.port, 2222);
+
+    // Serial launch.
+    let args = Args::try_parse_from([
+        "maelstromssh-web",
+        "/dev/ttyUSB0",
+        "--serial",
+        "-b",
+        "115200",
+        "--parity",
+        "even",
+    ])
+    .unwrap();
+    let spec = crate::launch::resolve_launch_spec_with(&args, &store, &ssh_config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(spec.protocol, Protocol::Serial);
+    assert_eq!(spec.host, "/dev/ttyUSB0");
+    let serial = spec.serial.unwrap();
+    assert_eq!(serial.baud, 115_200);
+    assert_eq!(serial.parity, Parity::Even);
+
+    // Telnet defaults to 23; raw requires --target-port.
+    let args = Args::try_parse_from(["maelstromssh-web", "switch.lan", "--telnet"]).unwrap();
+    let spec = crate::launch::resolve_launch_spec_with(&args, &store, &ssh_config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(spec.protocol, Protocol::Telnet);
+    assert_eq!(spec.port, 23);
+
+    assert!(Args::try_parse_from(["maelstromssh-web", "10.0.0.2", "--raw"]).is_err());
+    let args = Args::try_parse_from([
+        "maelstromssh-web",
+        "10.0.0.2",
+        "--raw",
+        "--target-port",
+        "4001",
+    ])
+    .unwrap();
+    let spec = crate::launch::resolve_launch_spec_with(&args, &store, &ssh_config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(spec.protocol, Protocol::Raw);
+    assert_eq!(spec.port, 4001);
+
+    // Rejects `-L` with `--serial` at CLI parse, and rejects bad `-L` spec on resolve.
+    assert!(
+        Args::try_parse_from([
+            "maelstromssh-web",
+            "/dev/ttyUSB0",
+            "--serial",
+            "-L",
+            "8080:localhost:80"
+        ])
+        .is_err()
+    );
+    let args = Args::try_parse_from(["maelstromssh-web", "example.com", "-L", "bogus"]).unwrap();
+    assert!(crate::launch::resolve_launch_spec_with(&args, &store, &ssh_config).is_err());
+
+    // Rejects `--log` or `--serial` without a target.
+    for argv in [
+        vec!["maelstromssh-web", "--log", "/tmp/x.log"],
+        vec!["maelstromssh-web", "--serial"],
+    ] {
+        let args = Args::try_parse_from(argv).unwrap();
+        assert!(crate::launch::resolve_launch_spec_with(&args, &store, &ssh_config).is_err());
+    }
+}
+
+#[test]
+fn web_auth_choice_and_connect_deserialization() {
+    use crate::api::WebAuthChoice;
+    use maelstromssh_core::target::AuthChoice;
+
+    let a: WebAuthChoice = serde_json::from_str("\"keyboard_interactive\"").unwrap();
+    assert_eq!(AuthChoice::from(a), AuthChoice::KeyboardInteractive);
+    let b: WebAuthChoice = serde_json::from_str("\"keyboard-interactive\"").unwrap();
+    assert_eq!(AuthChoice::from(b), AuthChoice::KeyboardInteractive);
+    let c: WebAuthChoice = serde_json::from_str("\"password\"").unwrap();
+    assert_eq!(AuthChoice::from(c), AuthChoice::Password);
 }

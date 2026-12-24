@@ -1,0 +1,235 @@
+//! CLI connection arguments and one-time server-side launch specs.
+//!
+//! Resolving the target, forwards, and optional `--log` path on the server
+//! keeps secrets and arbitrary filesystem paths out of URLs and WebSocket
+//! payloads.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Result, bail};
+use maelstromssh_core::config::{
+    AuthMethod, FlowControl, ForwardKind, ForwardRule, Parity, ProfileStore, Protocol,
+    SerialSettings, SshConfig, parse_forward,
+};
+use maelstromssh_core::target::{JumpHost, Target, TargetArgs};
+use serde::{Deserialize, Serialize};
+
+use crate::Args;
+
+/// Serial line settings. The defaults are 9600 8N1 without flow control.
+#[derive(clap::Args, Clone, Copy, Debug)]
+pub struct LineArgs {
+    /// Baud rate.
+    #[arg(short, long, default_value_t = 9600)]
+    pub baud: u32,
+    /// Data bits (5-8).
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(5..=8))]
+    pub data_bits: u8,
+    #[arg(long, value_enum, default_value = "none")]
+    pub parity: Parity,
+    /// Stop bits (1 or 2).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+    pub stop_bits: u8,
+    /// Flow control: none, software (XON/XOFF) or hardware (RTS/CTS).
+    #[arg(long, value_enum, default_value = "none")]
+    pub flow: FlowControl,
+}
+
+impl From<LineArgs> for SerialSettings {
+    fn from(a: LineArgs) -> Self {
+        SerialSettings {
+            baud: a.baud,
+            data_bits: a.data_bits,
+            parity: a.parity,
+            stop_bits: a.stop_bits,
+            flow_control: a.flow,
+        }
+    }
+}
+
+/// Serializable jump host entry inside [`LaunchSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchJump {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub auth: AuthMethod,
+}
+
+impl From<JumpHost> for LaunchJump {
+    fn from(j: JumpHost) -> Self {
+        Self {
+            host: j.host,
+            port: j.port,
+            user: j.user,
+            auth: j.auth,
+        }
+    }
+}
+
+impl From<LaunchJump> for JumpHost {
+    fn from(j: LaunchJump) -> Self {
+        Self {
+            host: j.host,
+            port: j.port,
+            user: j.user,
+            auth: j.auth,
+        }
+    }
+}
+
+/// Fully resolved connection request (plus optional `--log` path) held
+/// server-side for a single tab startup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchSpec {
+    pub protocol: Protocol,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub auth: AuthMethod,
+    pub jump: Vec<LaunchJump>,
+    pub forwards: Vec<ForwardRule>,
+    pub serial: Option<SerialSettings>,
+    pub warnings: Vec<String>,
+    pub log: Option<PathBuf>,
+}
+
+impl LaunchSpec {
+    pub fn from_target(target: Target, log: Option<PathBuf>) -> Self {
+        Self {
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            user: target.user,
+            auth: target.auth,
+            jump: target.jump.into_iter().map(Into::into).collect(),
+            forwards: target.forwards,
+            serial: target.serial,
+            warnings: target.warnings,
+            log,
+        }
+    }
+
+    pub fn into_parts(self) -> (Target, Option<PathBuf>) {
+        let target = Target {
+            protocol: self.protocol,
+            host: self.host,
+            port: self.port,
+            user: self.user,
+            auth: self.auth,
+            jump: self.jump.into_iter().map(Into::into).collect(),
+            forwards: self.forwards,
+            serial: self.serial,
+            warnings: self.warnings,
+        };
+        (target, self.log)
+    }
+
+    pub fn label(&self) -> String {
+        Target {
+            protocol: self.protocol,
+            host: self.host.clone(),
+            port: self.port,
+            user: self.user.clone(),
+            auth: self.auth.clone(),
+            jump: Vec::new(),
+            forwards: Vec::new(),
+            serial: self.serial,
+            warnings: Vec::new(),
+        }
+        .label()
+    }
+}
+
+/// One-time launch entry stored in `App.launches`.
+pub struct LaunchEntry {
+    pub spec: LaunchSpec,
+    pub title: String,
+    pub expires: Instant,
+}
+
+/// Resolves CLI connection flags against the default profile store and SSH config.
+/// Returns `Ok(None)` when no connection flags were passed.
+pub fn resolve_launch_spec(args: &Args) -> Result<Option<LaunchSpec>> {
+    if !has_connection_args(args) {
+        return Ok(None);
+    }
+    let store = ProfileStore::default_location()?;
+    let ssh_config = SshConfig::load_default()?;
+    resolve_launch_spec_with(args, &store, &ssh_config)
+}
+
+/// Resolves CLI connection flags against an explicit profile store and SSH config.
+pub fn resolve_launch_spec_with(
+    args: &Args,
+    store: &ProfileStore,
+    ssh_config: &SshConfig,
+) -> Result<Option<LaunchSpec>> {
+    if !has_connection_args(args) {
+        return Ok(None);
+    }
+    let target = if args.serial {
+        let Some(ref dev) = args.target else {
+            bail!("provide a serial device path (e.g. /dev/ttyUSB0)");
+        };
+        Target::serial(dev, args.line.into())
+    } else if args.telnet || args.raw {
+        let Some(ref host) = args.target else {
+            bail!("provide a host");
+        };
+        let protocol = if args.telnet {
+            Protocol::Telnet
+        } else {
+            Protocol::Raw
+        };
+        let port = args
+            .target_port
+            .or_else(|| protocol.default_port())
+            .unwrap_or(0);
+        Target::tcp(protocol, host, port)
+    } else {
+        let mut target = TargetArgs {
+            target: args.target.clone(),
+            port: args.target_port,
+            identity: args.identity.clone(),
+            profile: args.profile.clone(),
+            auth: args.auth,
+            jump: args.jump.clone(),
+        }
+        .resolve_any_with(store, ssh_config)?;
+        let mut forwards: Vec<ForwardRule> =
+            Vec::with_capacity(args.local.len() + args.remote.len() + args.dynamic.len());
+        for spec in &args.local {
+            forwards.push(parse_forward(spec, ForwardKind::Local)?);
+        }
+        for spec in &args.remote {
+            forwards.push(parse_forward(spec, ForwardKind::Remote)?);
+        }
+        for spec in &args.dynamic {
+            forwards.push(parse_forward(spec, ForwardKind::Dynamic)?);
+        }
+        if !forwards.is_empty() && target.protocol != Protocol::Ssh {
+            bail!("port forwards need an SSH connection");
+        }
+        target.forwards.extend(forwards);
+        target
+    };
+    Ok(Some(LaunchSpec::from_target(target, args.log.clone())))
+}
+
+fn has_connection_args(args: &Args) -> bool {
+    args.target.is_some()
+        || args.profile.is_some()
+        || args.serial
+        || args.telnet
+        || args.raw
+        || args.target_port.is_some()
+        || args.identity.is_some()
+        || args.auth.is_some()
+        || args.jump.is_some()
+        || !args.local.is_empty()
+        || !args.remote.is_empty()
+        || !args.dynamic.is_empty()
+        || args.log.is_some()
+}

@@ -27,11 +27,15 @@ mod auth;
 mod conn;
 mod idle;
 mod instance;
+mod launch;
 #[cfg(test)]
 mod tests;
 
 /// How long the browser has to read the redirect file before it is deleted.
 pub const REDIRECT_FILE_LIFETIME: Duration = Duration::from_secs(30);
+
+/// How long a one-time CLI launch spec stays valid waiting for the browser tab.
+const LAUNCH_LIFETIME: Duration = Duration::from_secs(300);
 
 /// Tried first when `--port` is not given; a free port is used if that is taken.
 const DEFAULT_PORT: u16 = 8022;
@@ -45,17 +49,60 @@ const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
     version,
     about = "SSH in the browser: terminal, file browser and port forwards"
 )]
-struct Args {
+pub struct Args {
     /// Port on 127.0.0.1 (default: 8022, or any free port if that is taken).
     #[arg(short, long)]
-    port: Option<u16>,
+    pub port: Option<u16>,
     /// Only print the link; do not open a browser.
     #[arg(long)]
-    no_browser: bool,
+    pub no_browser: bool,
     /// Launch as a desktop app: reuse a running instance and exit automatically
     /// after the browser closes.
     #[arg(long)]
-    app: bool,
+    pub app: bool,
+    /// user@host, or just host (defaults to $USER). Host aliases from
+    /// ~/.ssh/config work. Omit if using --profile.
+    pub target: Option<String>,
+    /// Load connection settings from a saved profile.
+    #[arg(long, conflicts_with = "target")]
+    pub profile: Option<String>,
+    /// Remote SSH, Telnet or raw TCP port (default 22 for SSH, 23 for Telnet).
+    #[arg(long = "target-port", value_name = "PORT")]
+    pub target_port: Option<u16>,
+    /// Private key to try first.
+    #[arg(short = 'i', long)]
+    pub identity: Option<PathBuf>,
+    /// Authentication method (default: auto).
+    #[arg(long, value_enum)]
+    pub auth: Option<maelstromssh_core::target::AuthChoice>,
+    /// Connect through one or more jump hosts (`[user@]host[:port][,...]`).
+    #[arg(short = 'J', long = "jump", value_name = "JUMP")]
+    pub jump: Option<String>,
+    /// Open <target> as a serial (COM) port (e.g. /dev/ttyUSB0).
+    #[arg(long, conflicts_with_all = ["target_port", "auth", "identity", "jump", "profile", "telnet", "raw"])]
+    pub serial: bool,
+    /// Connect over Telnet (port 23 unless --target-port is given).
+    #[arg(long, conflicts_with_all = ["auth", "identity", "jump", "profile", "raw"])]
+    pub telnet: bool,
+    /// Open a raw TCP connection (needs --target-port).
+    #[arg(long, requires = "target_port", conflicts_with_all = ["auth", "identity", "jump", "profile"])]
+    pub raw: bool,
+    #[command(flatten)]
+    pub line: launch::LineArgs,
+    /// Local forward: [bind:]port:host:hostport (repeatable).
+    #[arg(short = 'L', long = "local-forward", value_name = "SPEC", conflicts_with_all = ["serial", "telnet", "raw"])]
+    pub local: Vec<String>,
+    /// Remote forward: [bind:]port:host:hostport (repeatable).
+    #[arg(short = 'R', long = "remote-forward", value_name = "SPEC", conflicts_with_all = ["serial", "telnet", "raw"])]
+    pub remote: Vec<String>,
+    /// Dynamic (SOCKS5) forward: [bind:]port (repeatable).
+    #[arg(short = 'D', long = "dynamic-forward", value_name = "SPEC", conflicts_with_all = ["serial", "telnet", "raw"])]
+    pub dynamic: Vec<String>,
+    /// Save everything the session prints to FILE (appended). A folder gets a
+    /// dated file; &H, &P, &Y, &M, &D, &T in the name become the host, port,
+    /// date and time.
+    #[arg(long, value_name = "FILE")]
+    pub log: Option<PathBuf>,
 }
 
 /// State shared by every request.
@@ -73,6 +120,8 @@ pub struct App {
     pub next_id: AtomicU64,
     /// One-time download tickets (see `api::download_ticket`).
     pub tickets: Mutex<HashMap<String, api::Ticket>>,
+    /// One-time CLI startup launch specs (see `launch`).
+    pub launches: Mutex<HashMap<String, launch::LaunchEntry>>,
 }
 
 impl App {
@@ -95,7 +144,43 @@ impl App {
             conns: Mutex::default(),
             next_id: AtomicU64::new(1),
             tickets: Mutex::default(),
+            launches: Mutex::default(),
         })
+    }
+
+    pub fn register_launch(&self, spec: launch::LaunchSpec) -> Result<(String, String)> {
+        let id = auth::new_token()?;
+        let title = spec.label();
+        let now = Instant::now();
+        let mut launches = self.launches.lock().unwrap_or_else(|p| p.into_inner());
+        launches.retain(|_, entry| entry.expires > now);
+        launches.insert(
+            id.clone(),
+            launch::LaunchEntry {
+                spec,
+                title: title.clone(),
+                expires: now + LAUNCH_LIFETIME,
+            },
+        );
+        Ok((id, title))
+    }
+
+    pub fn peek_launch_title(&self, id: &str) -> Option<String> {
+        let now = Instant::now();
+        let launches = self.launches.lock().unwrap_or_else(|p| p.into_inner());
+        launches
+            .get(id)
+            .filter(|entry| entry.expires > now)
+            .map(|entry| entry.title.clone())
+    }
+
+    pub fn take_launch(&self, id: &str) -> Option<launch::LaunchSpec> {
+        let now = Instant::now();
+        let mut launches = self.launches.lock().unwrap_or_else(|p| p.into_inner());
+        launches
+            .remove(id)
+            .filter(|entry| entry.expires > now)
+            .map(|entry| entry.spec)
     }
 
     pub fn conn(&self, id: u64) -> Option<Arc<conn::Conn>> {
@@ -176,11 +261,19 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
+    let launch_spec = launch::resolve_launch_spec(&args)?;
 
     if args.app {
-        run_app_mode(&args).await
+        run_app_mode(&args, launch_spec).await
     } else {
-        run_default_mode(&args).await
+        run_default_mode(&args, launch_spec).await
+    }
+}
+
+fn build_url(port: u16, token: &str, launch_id: Option<&str>) -> String {
+    match launch_id {
+        Some(id) => format!("http://127.0.0.1:{port}/#token={token}&launch={id}"),
+        None => format!("http://127.0.0.1:{port}/#token={token}"),
     }
 }
 
@@ -196,13 +289,18 @@ async fn bind_port(port: Option<u16>) -> Result<TcpListener> {
     }
 }
 
-async fn run_default_mode(args: &Args) -> Result<()> {
+async fn run_default_mode(args: &Args, launch_spec: Option<launch::LaunchSpec>) -> Result<()> {
     let listener = bind_port(args.port).await?;
     let port = listener.local_addr()?.port();
     let app = App::new(port, auth::new_token()?, false, None);
+    let launch_id = match launch_spec {
+        Some(spec) => Some(app.register_launch(spec)?.0),
+        None => None,
+    };
 
-    // The token goes in the fragment, which the browser never sends anywhere.
-    let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
+    // The token (and optional one-time launch id) goes in the fragment, which
+    // the browser never sends anywhere.
+    let url = build_url(port, &app.token, launch_id.as_deref());
     println!("MaelstromSSH web UI: {url}");
     println!("Only this machine can connect. Keep the link private; Ctrl-C stops the server.");
     let opener = if args.no_browser {
@@ -236,7 +334,7 @@ async fn run_default_mode(args: &Args) -> Result<()> {
     result
 }
 
-async fn run_app_mode(args: &Args) -> Result<()> {
+async fn run_app_mode(args: &Args, launch_spec: Option<launch::LaunchSpec>) -> Result<()> {
     let runtime_dir = instance::runtime_dir(None)?;
     let uid = instance::current_uid();
     let lock = instance::acquire_lock(&runtime_dir)?;
@@ -251,7 +349,8 @@ async fn run_app_mode(args: &Args) -> Result<()> {
     {
         let record = record.clone();
         drop(lock);
-        return handoff_existing_instance(&runtime_dir, &record, args.no_browser).await;
+        return handoff_existing_instance(&runtime_dir, &record, args.no_browser, launch_spec)
+            .await;
     }
 
     let listener = bind_port(args.port).await?;
@@ -275,7 +374,11 @@ async fn run_app_mode(args: &Args) -> Result<()> {
     drop(lock);
 
     let app = App::new(port, token, true, Some(runtime_dir.clone()));
-    let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
+    let launch_id = match launch_spec {
+        Some(spec) => Some(app.register_launch(spec)?.0),
+        None => None,
+    };
+    let url = build_url(port, &app.token, launch_id.as_deref());
     println!("MaelstromSSH web UI: {url}");
     println!(
         "Only this machine can connect. Keep the link private; exits automatically after the browser closes."
@@ -343,8 +446,23 @@ async fn handoff_existing_instance(
     runtime_dir: &Path,
     record: &instance::InstanceRecord,
     no_browser: bool,
+    launch_spec: Option<launch::LaunchSpec>,
 ) -> Result<()> {
-    let url = format!("http://127.0.0.1:{}/#token={}", record.port, record.token);
+    let launch_id = match launch_spec {
+        Some(spec) => {
+            let dir = runtime_dir.to_path_buf();
+            let port = record.port;
+            let token = record.token.clone();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    instance::register_launch(&dir, port, &token, &spec)
+                })
+                .await??,
+            )
+        }
+        None => None,
+    };
+    let url = build_url(record.port, &record.token, launch_id.as_deref());
     if no_browser {
         println!("MaelstromSSH web UI: {url}");
         return Ok(());
@@ -376,6 +494,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/ping", get(api::ping))
         .route("/api/heartbeat", post(api::heartbeat))
         .route("/api/app/redirect", post(api::app_redirect))
+        .route("/api/app/launch", post(api::app_launch))
+        .route("/api/launch/{id}", get(api::launch_info))
         .route("/api/hosts", get(api::hosts))
         .route("/api/serial-ports", get(api::serial_ports))
         .route("/api/profiles", post(api::save_profile))

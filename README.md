@@ -118,22 +118,28 @@ its status bar.
 
 ```bash
 maelstromssh-web                     # starts the server and opens your browser
+maelstromssh-web user@host           # open a connection directly in the first tab
+maelstromssh-web --profile mybox     # launch a saved profile
+maelstromssh-web --serial /dev/ttyUSB0 -b 115200 --log ~/logs
+maelstromssh-web -L 8080:localhost:80 user@host
 maelstromssh-web --no-browser        # only print the login link
-maelstromssh-web --port 9000         # another port (default 8022, or a free one)
+maelstromssh-web --port 9000         # another server port (default 8022, or a free one)
 maelstromssh-web --app               # optional app mode (single instance, auto-exits)
 ```
 
 Each browser tab is one SSH connection with:
 
-- a terminal;
-- a file browser — upload (button or drag and drop), download, rename, delete, new folder;
-- port forwards you can add and stop while connected.
+- a terminal (`Ctrl+Shift+C` copies selected text, `Ctrl+Alt+S` opens the snippet picker);
+- a file browser — upload (button or drag and drop, with live progress/speed and per-file cancel), download, rename, delete, new folder (SFTP resume is not supported in the browser; use the CLI or desktop window for resume);
+- port forwards you can add on connect or add and stop while connected.
 
 or one serial port, Telnet or raw TCP connection (choose the type in *New
-connection*), with a terminal and, for serial and Telnet, a *Send break* button.
+connection* or pass `--serial`, `--telnet`, or `--raw` on the command line),
+with a terminal and, for serial and Telnet, a *Send break* button.
 
 Saved profiles and your `~/.ssh/config` hosts are listed in the sidebar, and
-profiles can be created and edited there. Login prompts appear as dialogs.
+profiles can be created and edited there (including the authentication method).
+Login prompts appear as dialogs, and closing a connected tab asks first.
 Ctrl-C in the terminal where it runs stops the server.
 
 Optional **app mode** (`--app`, also installed as the **MaelstromSSH Web**

@@ -8,7 +8,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-maelstromssh-core = { path = "../core" }
+maelstromssh-core = { path = "../core", features = ["clap"] }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }

@@ -264,14 +264,62 @@ pub fn probe_instance(port: u16, token: &str, expected_pid: u32) -> Result<()> {
 
 /// Notifies a running `--app` server to schedule cleanup for `filename`.
 pub fn register_redirect(port: u16, token: &str, filename: &str) -> Result<()> {
+    let body = serde_json::json!({ "file": filename });
+    let (status, _) = post_local_json(port, token, "/api/app/redirect", &body)?;
+    if status != 200 && status != 204 {
+        bail!("redirect registration returned HTTP {status}");
+    }
+    Ok(())
+}
+
+/// Hands a CLI launch spec to a running `--app` server through a private
+/// `0600` file inside `dir`, returning the one-time launch id.
+pub fn register_launch(
+    dir: &Path,
+    port: u16,
+    token: &str,
+    spec: &crate::launch::LaunchSpec,
+) -> Result<String> {
+    let suffix = random_hex_suffix()?;
+    let filename = format!(
+        "maelstromssh-web-launch-{}-{suffix}.json",
+        std::process::id()
+    );
+    let path = dir.join(&filename);
+    let json = serde_json::to_vec(spec)?;
+    write_private_file(&path, &json)?;
+
+    let body = serde_json::json!({ "file": filename });
+    let res = post_local_json(port, token, "/api/app/launch", &body);
+    let (status, resp) = match res {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+    };
+    if status != 200 {
+        let _ = std::fs::remove_file(&path);
+        bail!("launch registration returned HTTP {status}");
+    }
+    let v: Value = serde_json::from_slice(&resp)?;
+    let id = v
+        .get("launch")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .context("missing launch id in response")?;
+    Ok(id.to_string())
+}
+
+fn post_local_json(port: u16, token: &str, path: &str, body: &Value) -> Result<(u16, Vec<u8>)> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT)?;
     stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
     stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
 
-    let body = serde_json::json!({ "file": filename }).to_string();
+    let body = body.to_string();
     let req = format!(
-        "POST /api/app/redirect HTTP/1.1\r\n\
+        "POST {path} HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\
          Origin: http://127.0.0.1:{port}\r\n\
          Authorization: Bearer {token}\r\n\
@@ -282,10 +330,29 @@ pub fn register_redirect(port: u16, token: &str, filename: &str) -> Result<()> {
         body.len()
     );
     stream.write_all(req.as_bytes())?;
+    read_http_response(&mut stream)
+}
 
-    let (status, _) = read_http_response(&mut stream)?;
-    if status != 200 && status != 204 {
-        bail!("redirect registration returned HTTP {status}");
+fn random_hex_suffix() -> Result<String> {
+    let mut rand = [0u8; 6];
+    getrandom::fill(&mut rand).map_err(|e| anyhow::anyhow!("random suffix: {e}"))?;
+    Ok(rand.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
+    let write_res = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .and_then(|mut f| {
+            f.write_all(data)?;
+            f.flush()
+        });
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(path);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
     }
     Ok(())
 }
@@ -369,26 +436,10 @@ pub fn discover_or_cleanup(dir: &Path, expected_uid: u32) -> Option<InstanceReco
 /// Atomically writes `record` to `dir/maelstromssh-web-app.json` with `0600`
 /// permissions and returns a guard that removes it on drop.
 pub fn write_instance_record(dir: &Path, record: &InstanceRecord) -> Result<InstanceGuard> {
-    let mut rand = [0u8; 6];
-    getrandom::fill(&mut rand).map_err(|e| anyhow::anyhow!("random suffix: {e}"))?;
-    let suffix: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+    let suffix = random_hex_suffix()?;
     let tmp = dir.join(format!("maelstromssh-web-app.{}.{suffix}.tmp", record.pid));
     let json = serde_json::to_vec(record)?;
-
-    let write_res = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(&json)?;
-            f.flush()
-        });
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("writing {}", tmp.display()));
-    }
+    write_private_file(&tmp, &json)?;
     let dest = instance_path(dir);
     if let Err(e) = std::fs::rename(&tmp, &dest) {
         let _ = std::fs::remove_file(&tmp);
