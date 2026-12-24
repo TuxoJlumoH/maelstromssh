@@ -66,6 +66,11 @@
       <div class="toolbar">
         <span class="status"><span class="dot"></span><span class="status-text"></span><span class="log-badge" hidden>Logging</span></span>
         <div class="toolbar-buttons">
+          <span class="font-controls" role="group" aria-label="Terminal font size">
+            <button class="icon font-dec" title="Decrease font size (Ctrl+Alt+-)" aria-label="Decrease font size">−</button>
+            <button class="font-reset" title="Reset font size (Ctrl+Alt+0)" aria-label="Reset font size">14px</button>
+            <button class="icon font-inc" title="Increase font size (Ctrl+Alt+=)" aria-label="Increase font size">+</button>
+          </span>
           <button class="open-snippets" title="Command snippets (Ctrl+Alt+S)">Snippets…</button>
           <button class="send-break" hidden disabled title="Send a break signal">Send break</button>
           <button class="toggle-files" disabled>Files</button>
@@ -332,6 +337,18 @@
       </div>
     </form>
   </dialog>
+
+  <div id="server-gone" class="server-gone" role="alertdialog" aria-modal="true" aria-labelledby="server-gone-title" hidden>
+    <div class="server-gone-card">
+      <img src="/assets/icon.svg" alt="" width="56" height="56">
+      <h2 id="server-gone-title">MaelstromSSH server unavailable</h2>
+      <p>The MaelstromSSH server has stopped (or restarted). Start it again from the menu or run <code>maelstromssh-web</code>.</p>
+      <p id="server-gone-status" class="muted small" hidden></p>
+      <div class="buttons">
+        <button id="server-gone-retry" type="button" class="primary">Try again</button>
+      </div>
+    </div>
+  </div>
 
   <script src="/assets/xterm.js"></script>
   <script src="/assets/addon-fit.js"></script>

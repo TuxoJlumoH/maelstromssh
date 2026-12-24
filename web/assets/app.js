@@ -53,15 +53,48 @@ const isAppMode = () => sessionStorage.getItem(APP_KEY) === "1";
 const tokenStorage = () => (isAppMode() ? sessionStorage : localStorage);
 const token = () => tokenStorage().getItem(TOKEN_KEY) || "";
 
-/// Shown when there is no valid token (e.g. the server was restarted).
+/// Shown when there is no valid token (e.g. opened without a link).
 /// Only forgets `refused`, not a newer token another tab stored meanwhile.
 function needLink(refused) {
   if (token() === refused) tokenStorage().removeItem(TOKEN_KEY);
+  if (!$("#server-gone").hidden) return;
   $("#welcome").replaceChildren(
     el("img", { src: "/assets/icon.svg", alt: "", width: "72", height: "72" }),
     el("h1", { text: "MaelstromSSH" }),
     el("p", { class: "muted", text: "Open the link that maelstromssh-web printed when it started." }));
   for (const b of document.querySelectorAll("#sidebar button")) b.disabled = true;
+}
+
+function hasOpenWebSocket() {
+  if (presenceWs && presenceWs.readyState !== WebSocket.CLOSED) return true;
+  return tabs.some((t) => t.ws && t.ws.readyState !== WebSocket.CLOSED);
+}
+
+function showServerGone(statusText = "") {
+  for (const d of document.querySelectorAll("dialog[open]")) d.close("cancel");
+  const status = $("#server-gone-status");
+  status.textContent = statusText;
+  status.hidden = !statusText;
+  $("#server-gone").hidden = false;
+  $("#server-gone-retry").focus();
+}
+
+function hideServerGone() {
+  $("#server-gone-status").hidden = true;
+  $("#server-gone").hidden = true;
+}
+
+let probingServer = false;
+async function probeServerOnce() {
+  if (probingServer || hasOpenWebSocket() || !$("#server-gone").hidden) return;
+  probingServer = true;
+  try {
+    await api("GET", "/api/hosts");
+  } catch (_) {
+    // api() shows the server-gone overlay when no WebSockets remain open.
+  } finally {
+    probingServer = false;
+  }
 }
 
 async function api(method, url, body) {
@@ -71,8 +104,23 @@ async function api(method, url, body) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
   }
-  const response = await fetch(url, options);
-  if (response.status === 401) needLink(used);
+  let response;
+  try {
+    response = await fetch(url, options);
+  } catch (err) {
+    if (!hasOpenWebSocket()) showServerGone();
+    throw err;
+  }
+  if (response.status === 401) {
+    if (used) {
+      if (token() === used) tokenStorage().removeItem(TOKEN_KEY);
+      if (!hasOpenWebSocket()) showServerGone();
+    } else {
+      needLink(used);
+    }
+  } else if (response.status === 502 || response.status === 503 || response.status === 504) {
+    if (!hasOpenWebSocket()) showServerGone();
+  }
   if (!response.ok) {
     const text = await response.text();
     throw new Error(text || `${response.status} ${response.statusText}`);
@@ -149,6 +197,7 @@ function nextQuestion() {
   const fields = $(".fields", askDialog);
   fields.replaceChildren();
   if (spec.monospace) fields.append(el("div", { class: "fingerprint", text: spec.monospace }));
+  if (spec.preview) fields.append(el("pre", { class: "paste-preview", text: spec.preview }));
   for (const field of spec.fields || []) {
     const input = el("input", {
       type: field.secret ? "password" : "text",
@@ -202,6 +251,73 @@ const welcome = $("#welcome");
 const tabs = [];
 let selected = null;
 
+const FONT_SIZE_KEY = "maelstromssh.fontSize";
+const DEFAULT_FONT_SIZE = 14;
+const MIN_FONT_SIZE = 8;
+const MAX_FONT_SIZE = 32;
+
+function clampFontSize(n) {
+  return Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, Math.round(n)));
+}
+
+function loadFontSize() {
+  const raw = localStorage.getItem(FONT_SIZE_KEY);
+  if (raw === null || raw.trim() === "") return DEFAULT_FONT_SIZE;
+  const n = Number(raw);
+  return Number.isFinite(n) ? clampFontSize(n) : DEFAULT_FONT_SIZE;
+}
+
+let fontSize = loadFontSize();
+
+function updateFontControls() {
+  for (const tab of tabs) {
+    tab.fontDecButton.disabled = fontSize <= MIN_FONT_SIZE;
+    tab.fontIncButton.disabled = fontSize >= MAX_FONT_SIZE;
+    tab.fontResetButton.textContent = `${fontSize}px`;
+  }
+}
+
+function setFontSize(next) {
+  fontSize = clampFontSize(next);
+  localStorage.setItem(FONT_SIZE_KEY, String(fontSize));
+  for (const tab of tabs) {
+    tab.term.options.fontSize = fontSize;
+    tab.refit();
+  }
+  updateFontControls();
+}
+
+function fontShortcutAction(e) {
+  if (!e.ctrlKey || !e.altKey) return null;
+  if (!e.shiftKey && (e.key === "=" || e.key === "+" || e.code === "Equal" || e.code === "NumpadAdd")) return "inc";
+  if (e.key === "+" && e.code === "Equal") return "inc";
+  if (!e.shiftKey && (e.key === "-" || e.code === "Minus" || e.code === "NumpadSubtract")) return "dec";
+  if (!e.shiftKey && (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0")) return "reset";
+  return null;
+}
+
+function updateDocumentTitle() {
+  const bell = tabs.some((t) => t.hasBell) ? "🔔 " : "";
+  if (!selected) {
+    document.title = `${bell}MaelstromSSH`;
+    return;
+  }
+  const prefix = selected.state === "connecting" ? "⟳ "
+    : selected.state === "closed" ? "✕ "
+    : "";
+  document.title = `${bell}${prefix}${selected.title} — MaelstromSSH`;
+}
+
+function clearSelectedBell() {
+  if (!document.hidden && selected && selected.hasBell) {
+    selected.hasBell = false;
+    updateDocumentTitle();
+  }
+}
+
+document.addEventListener("visibilitychange", clearSelectedBell);
+window.addEventListener("focus", clearSelectedBell);
+
 const encoder = new TextEncoder();
 
 const TERMINAL_THEME = {
@@ -232,12 +348,16 @@ class Tab {
     /// other protocols and while not connected.
     this.conn = null;
     this.live = false;
+    this.state = "connecting";
+    this.hasActivity = false;
+    this.hasBell = false;
     this.ws = null;
     this.nextId = 1;
     this.replies = new Map();
     this.cwd = null;
 
     this.button = el("div", { class: "tab", role: "tab", tabindex: "0", title, onclick: () => select(this) },
+      el("span", { class: "activity-dot", "aria-hidden": "true" }),
       el("span", { class: "label", text: title }),
       el("button", { class: "close", title: "Close", "aria-label": "Close tab",
         onclick: (e) => { e.stopPropagation(); this.close(); } }, "×"));
@@ -254,6 +374,12 @@ class Tab {
     this.filesButton = $(".toggle-files", this.view);
     this.forwardsButton = $(".toggle-forwards", this.view);
     this.breakButton = $(".send-break", this.view);
+    this.fontDecButton = $(".font-dec", this.view);
+    this.fontResetButton = $(".font-reset", this.view);
+    this.fontIncButton = $(".font-inc", this.view);
+    this.fontDecButton.addEventListener("click", () => { setFontSize(fontSize - 1); if (this.live) this.term.focus(); });
+    this.fontResetButton.addEventListener("click", () => { setFontSize(DEFAULT_FONT_SIZE); if (this.live) this.term.focus(); });
+    this.fontIncButton.addEventListener("click", () => { setFontSize(fontSize + 1); if (this.live) this.term.focus(); });
     this.breakButton.addEventListener("click", () => this.sendBreak());
     $(".open-snippets", this.view).addEventListener("click", () => openSnippetPicker());
     if (target.serial || target.tcp) {
@@ -264,7 +390,7 @@ class Tab {
     this.term = new Terminal({
       cursorBlink: true,
       fontFamily: '"JetBrains Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, monospace',
-      fontSize: 14,
+      fontSize,
       // At 1.0 some fonts (Noto Sans Mono) lose the underscore row.
       lineHeight: 1.2,
       scrollback: 10000,
@@ -273,7 +399,16 @@ class Tab {
     });
     this.fit = new FitAddon.FitAddon();
     this.term.loadAddon(this.fit);
+    const termWrap = $(".terminal-wrap", this.view);
     this.term.open($(".terminal", this.view));
+    termWrap.addEventListener("paste", (e) => {
+      if (!this.live || this.term.modes.bracketedPasteMode) return;
+      const text = e.clipboardData?.getData("text/plain");
+      if (!text || !/[\r\n]/.test(text)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.confirmPaste(text);
+    }, { capture: true });
     this.term.attachCustomKeyEventHandler((e) => {
       if (e.type === "keydown" && e.ctrlKey && e.shiftKey && !e.altKey
         && (e.key === "C" || e.key === "c") && this.term.hasSelection()) {
@@ -281,8 +416,11 @@ class Tab {
         navigator.clipboard?.writeText(this.term.getSelection()).catch(() => {});
         return false;
       }
-      // Let Ctrl+Alt+S open the snippet picker instead of reaching the shell.
+      // Let Ctrl+Alt+S and font-size shortcuts reach window instead of the shell.
       if (e.ctrlKey && e.altKey && !e.shiftKey && (e.key === "s" || e.key === "S")) {
+        return false;
+      }
+      if (fontShortcutAction(e) !== null) {
         return false;
       }
       return true;
@@ -293,8 +431,14 @@ class Tab {
     // The tab keeps the host name, so tabs stay distinguishable; the
     // shell's window title goes into the tooltip.
     this.term.onTitleChange((t) => { this.button.title = t ? `${title} — ${t}` : title; });
+    this.term.onBell(() => {
+      if (this !== selected || document.hidden) {
+        this.hasBell = true;
+        updateDocumentTitle();
+      }
+    });
     this.resizer = new ResizeObserver(() => this.refit());
-    this.resizer.observe($(".terminal-wrap", this.view));
+    this.resizer.observe(termWrap);
 
     this.setupFiles();
     this.setupForwards();
@@ -305,8 +449,34 @@ class Tab {
     }
 
     tabs.push(this);
+    updateFontControls();
     select(this);
     this.connect();
+  }
+
+  setActivity(active) {
+    if (this.hasActivity === active) return;
+    this.hasActivity = active;
+    this.button.classList.toggle("activity", active);
+  }
+
+  async confirmPaste(text) {
+    const MAX_PREVIEW_LINES = 10;
+    const lines = text.replace(/\r\n?/g, "\n").split("\n");
+    const shown = lines.slice(0, MAX_PREVIEW_LINES).join("\n");
+    const preview = lines.length > MAX_PREVIEW_LINES
+      ? `${shown}\n… (${lines.length - MAX_PREVIEW_LINES} more lines)`
+      : shown;
+    const ok = await ask({
+      owner: this,
+      title: "Confirm multi-line paste",
+      message: `Paste ${lines.length} lines into ${this.title}? Each newline will be sent as Enter.`,
+      preview,
+      ok: "Paste",
+      cancel: "Cancel",
+    });
+    if (ok && this.live) this.term.paste(text);
+    if (this.live) this.term.focus();
   }
 
   refit() {
@@ -315,6 +485,7 @@ class Tab {
   }
 
   setState(state, text) {
+    this.state = state;
     this.view.classList.toggle("connected", state === "connected");
     this.view.classList.toggle("closed", state === "closed");
     this.status.textContent = text;
@@ -328,6 +499,7 @@ class Tab {
       this.togglePanel(this.filesPanel, false);
       this.togglePanel(this.forwardsPanel, false);
     }
+    if (this === selected) updateDocumentTitle();
   }
 
   connect() {
@@ -360,6 +532,7 @@ class Tab {
     ws.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) {
         this.term.write(new Uint8Array(event.data));
+        if (this !== selected) this.setActivity(true);
       } else {
         this.handle(JSON.parse(event.data));
       }
@@ -376,6 +549,7 @@ class Tab {
         // offer no Reconnect that would send it a login.
         this.closed("Lost the connection to maelstromssh-web. Start it again and open the new link it prints.",
           { serverLost: true });
+        if (!hasOpenWebSocket()) probeServerOnce();
       }
     };
   }
@@ -560,6 +734,7 @@ class Tab {
     const index = tabs.indexOf(this);
     if (index !== -1) tabs.splice(index, 1);
     if (selected === this) select(tabs[Math.min(index, tabs.length - 1)] || null);
+    else updateDocumentTitle();
   }
 
   togglePanel(panel, show) {
@@ -859,11 +1034,14 @@ function select(tab) {
     t.button.setAttribute("aria-selected", on);
   }
   if (tab) {
+    tab.setActivity(false);
+    if (!document.hidden) tab.hasBell = false;
     requestAnimationFrame(() => {
       tab.refit();
       if (tab.live) tab.term.focus();
     });
   }
+  updateDocumentTitle();
 }
 
 // ---------------------------------------------------------------------------
@@ -877,7 +1055,10 @@ function startPresence() {
   const ws = new WebSocket(`ws://${location.host}/api/presence`, ["maelstromssh", `token-${token()}`]);
   presenceWs = ws;
   ws.onclose = () => {
-    if (presenceWs === ws) presenceWs = null;
+    if (presenceWs === ws) {
+      presenceWs = null;
+      if (!hasOpenWebSocket()) probeServerOnce();
+    }
   };
 }
 
@@ -1484,10 +1665,52 @@ window.addEventListener("keydown", (e) => {
     setSidebarOpen(false);
     return;
   }
-  if (document.querySelector("dialog[open]")) return;
+  if (!$("#server-gone").hidden || document.querySelector("dialog[open]")) return;
   if (e.ctrlKey && e.altKey && !e.shiftKey && (e.key === "s" || e.key === "S")) {
     e.preventDefault();
     openSnippetPicker();
+    return;
+  }
+  const fontAction = fontShortcutAction(e);
+  if (fontAction) {
+    e.preventDefault();
+    if (fontAction === "inc") setFontSize(fontSize + 1);
+    else if (fontAction === "dec") setFontSize(fontSize - 1);
+    else setFontSize(DEFAULT_FONT_SIZE);
+  }
+});
+
+$("#server-gone-retry").addEventListener("click", async () => {
+  const btn = $("#server-gone-retry");
+  const status = $("#server-gone-status");
+  btn.disabled = true;
+  status.textContent = "Checking…";
+  status.hidden = false;
+  const used = token();
+  try {
+    const response = await fetch("/api/hosts", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${used}` },
+    });
+    if (response.status === 401) {
+      if (used && token() === used) tokenStorage().removeItem(TOKEN_KEY);
+      status.textContent = "The server restarted with a new token. Open the new link printed by maelstromssh-web.";
+      return;
+    }
+    if (!response.ok) {
+      status.textContent = `Server returned ${response.status} ${response.statusText}.`;
+      return;
+    }
+    hideServerGone();
+    for (const b of document.querySelectorAll("#sidebar button")) b.disabled = false;
+    startPresence();
+    loadHosts();
+    loadSshKeys();
+    loadSnippets();
+  } catch (_) {
+    status.textContent = "Still unable to reach the server.";
+  } finally {
+    btn.disabled = false;
   }
 });
 

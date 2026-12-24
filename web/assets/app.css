@@ -143,6 +143,15 @@ section h2 { margin-bottom: 6px; }
   white-space: nowrap;
 }
 .tab .label { overflow: hidden; text-overflow: ellipsis; }
+.tab .activity-dot {
+  display: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.tab.activity:not(.selected) .activity-dot { display: inline-block; }
 .tab.selected { background: var(--bg); border-color: var(--border); color: var(--text); margin-bottom: -1px; }
 .tab .close { border: none; background: none; padding: 0 4px; color: var(--muted); }
 .tab .close:hover { color: var(--text); }
@@ -165,11 +174,18 @@ section h2 { margin-bottom: 6px; }
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 10px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
 }
-.toolbar-buttons { display: flex; gap: 6px; }
+.toolbar-buttons { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.font-controls { display: inline-flex; align-items: center; }
+.font-controls button { border-radius: 0; padding: 5px 8px; }
+.font-controls button:first-child { border-radius: var(--radius) 0 0 var(--radius); }
+.font-controls button:last-child { border-radius: 0 var(--radius) var(--radius) 0; }
+.font-controls button + button { border-left: none; }
+.font-controls .font-reset { min-width: 46px; text-align: center; font-variant-numeric: tabular-nums; }
 
 .status { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--muted); }
 .status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -331,6 +347,58 @@ dialog::backdrop { background: rgba(0, 0, 0, .55); }
   border: 1px solid var(--border);
   border-radius: var(--radius);
   word-break: break-all;
+}
+.paste-preview {
+  margin: 0;
+  font-family: ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre;
+}
+
+.server-gone {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(11, 13, 17, .85);
+}
+.server-gone-card {
+  width: min(440px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, .55);
+}
+.server-gone-card h2 {
+  font-size: 16px;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text);
+}
+.server-gone-card p { margin: 0; }
+.server-gone-card code {
+  font-family: ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 13px;
+  padding: 1px 5px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
 }
 
 .sidebar-toggle { display: none; align-self: center; margin-right: 4px; margin-bottom: 5px; }

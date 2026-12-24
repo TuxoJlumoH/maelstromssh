@@ -1,6 +1,6 @@
 //! A single terminal cell: one character plus the SGR attributes it was
 //! written with. Front-ends map [`Attrs`] onto their own styling model
-//! (ratatui `Style`, GUI text attributes, ...) — core stays UI-agnostic.
+//! (GUI text attributes, terminal styles, ...) — core stays UI-agnostic.
 
 /// A terminal color, either the theme default, a 256-palette index, or 24-bit
 /// RGB (the SGR `38;5;n` / `38;2;r;g;b` forms).

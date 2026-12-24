@@ -469,6 +469,17 @@ invalid, and the page then asks for the new one. When started without a
 - **Terminal & shortcuts**: `xterm.js`, resized with the window. Closed
   connections show a *Reconnect* button. `Ctrl+Shift+C` copies the active
   terminal selection, and `Ctrl+Alt+S` opens the searchable snippet picker.
+  The browser tab title tracks the active connection and its state (`⟳`
+  connecting, `✕` closed), inactive tabs show an activity dot on new output,
+  and a terminal bell while unfocused adds `🔔` to the page title until the
+  tab is focused. Pasting multi-line text into a live terminal shows a
+  preview and asks for confirmation unless bracketed paste mode is active
+  (clicking snippets does not prompt). Use the toolbar `−` / `14px` / `+`
+  buttons or `Ctrl+Alt+-` / `Ctrl+Alt+0` / `Ctrl+Alt+=` to change the
+  terminal font size (8–32 px, saved in the browser).
+- **Server restart / disconnect**: if the local `maelstromssh-web` server
+  stops answering, an overlay explains how to start it again from the menu
+  or terminal and offers a *Try again* button for a single check.
 - **Session logs**: tick *Save a log of the session output* in *New
   connection* to log into `~/.local/share/maelstromssh/logs/`
   (`HOST-YYYYMMDD-HHMMSS.log`, mode 600), or pass `--log <FILE>` on the

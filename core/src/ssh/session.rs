@@ -14,7 +14,7 @@ use super::auth::{Authenticator, KeyFile};
 use super::client::{ClientHandler, HostKeyVerifier, ServerEvent};
 
 /// A connected, authenticated SSH session. Wraps a `russh::client::Handle`
-/// so callers (CLI/TUI/GUI) never touch `russh` types directly.
+/// so callers (CLI/GUI/web) never touch `russh` types directly.
 pub struct Session {
     handle: Arc<Handle<ClientHandler>>,
     /// Jump-host sessions kept alive while this target session is open,
@@ -245,7 +245,7 @@ impl Session {
 
     /// Opens an interactive shell channel with a PTY, matching the given
     /// terminal type and size. Returns the raw channel; driving stdin/stdout
-    /// I/O and resize events is the caller's responsibility (CLI/TUI layer).
+    /// I/O and resize events is the caller's responsibility (front-end layer).
     pub async fn open_shell(&self, term_type: &str, cols: u32, rows: u32) -> Result<Channel<Msg>> {
         let channel = self
             .handle

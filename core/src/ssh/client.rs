@@ -22,7 +22,7 @@ pub trait HostKeyVerifier: Send + Sync {
 
 /// Insecure: accepts any host key unconditionally. Only intended for
 /// integration tests against a throwaway local sshd — never wire this up as
-/// a default in the CLI/TUI/GUI.
+/// a default in the CLI/GUI/web front-ends.
 pub struct AcceptAll;
 
 impl HostKeyVerifier for AcceptAll {

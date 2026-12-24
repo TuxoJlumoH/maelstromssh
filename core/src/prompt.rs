@@ -1,7 +1,7 @@
 //! Interactive questions asked while a connection is being set up: secrets
 //! (passwords, key passphrases), unknown host keys, and keyboard-interactive
 //! (2FA/OTP) challenges. Each front-end supplies its own [`Prompter`]; the
-//! CLI and TUI share [`TtyPrompter`] (behind the `tty` feature).
+//! CLI uses [`TtyPrompter`] (behind the `tty` feature).
 //!
 //! Prompters are called from inside the async connect task and may block
 //! (reading stdin, waiting on a GUI dialog), so sessions must run on a

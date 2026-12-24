@@ -1,7 +1,7 @@
 //! Terminal emulation: a full character grid with SGR attributes, bounded
 //! scrollback, reflow-on-resize, scroll regions, and the alternate screen —
-//! driven by a [`vte`] parser and rendered by front-ends (the `ratatui` TUI
-//! today). Core stays UI-agnostic: front-ends read cells via
+//! driven by a [`vte`] parser and rendered by front-ends (such as the GUI).
+//! Core stays UI-agnostic: front-ends read cells via
 //! [`Terminal::viewport_line`] and push bytes with [`Terminal::feed`].
 //!
 //! Scope notes:
@@ -125,7 +125,7 @@ impl Terminal {
     }
 
     /// Resizes the terminal, reflowing the primary screen (the alternate
-    /// screen is clipped/padded instead, as TUI apps redraw on SIGWINCH).
+    /// screen is clipped/padded instead, as full-screen apps redraw on SIGWINCH).
     /// Any lifted scrollback view snaps back to live.
     pub fn resize(&mut self, cols: u32, rows: u32) {
         let cols = cols.max(1);

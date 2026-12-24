@@ -20,8 +20,22 @@
   (`Ctrl+Alt+S` and *Snippets…* button), `Ctrl+Shift+C` copy selection,
   confirmation before closing a live tab, and a sidebar toggle on narrow
   windows.
+- Browser UI: browser tab title shows the active connection name and state
+  (`⟳` connecting, `✕` closed); inactive tabs show a small dot when new
+  output arrives, and a terminal bell in an inactive or hidden tab adds `🔔`
+  to the browser tab title until focused.
+- Browser UI: confirmation dialog with a preview before pasting multi-line
+  text into a live terminal (skipped when bracketed paste mode is active or
+  when sending snippets).
+- Browser UI: terminal font size buttons (`−`, reset, `+`) and shortcuts
+  (`Ctrl+Alt+-`, `Ctrl+Alt+0`, `Ctrl+Alt+=`) saved in the browser, plus a
+  server-unavailable overlay with a *Try again* button when the local
+  server stops or restarts.
 
 ### Changed
+
+- Removed leftover references to the retired terminal UI from core
+  documentation comments.
 
 - Browser UI (`--app` mode): hardened single-instance discovery, launch
   hand-off, tab presence tracking, idle shutdown, and token handling.

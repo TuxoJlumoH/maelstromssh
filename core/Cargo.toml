@@ -32,7 +32,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 [features]
 # CLI argument parsing for `target::TargetArgs`.
 clap = ["dep:clap"]
-# Terminal prompts (`prompt::TtyPrompter`) for the CLI and TUI.
+# Terminal prompts (`prompt::TtyPrompter`) for the CLI.
 tty = ["dep:rpassword"]
 
 [dev-dependencies]

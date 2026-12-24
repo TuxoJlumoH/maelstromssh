@@ -1,5 +1,5 @@
 //! SSH transport: connecting, authenticating, and driving interactive shell
-//! channels. Wraps `russh` behind a small API so callers (CLI/TUI/GUI) never
+//! channels. Wraps `russh` behind a small API so callers (CLI/GUI/web) never
 //! touch `russh` types directly.
 
 mod auth;

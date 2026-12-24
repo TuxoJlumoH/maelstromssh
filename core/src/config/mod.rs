@@ -1,5 +1,5 @@
-//! Session/profile management: persisted connection settings that CLI, TUI,
-//! and future GUI front-ends all read/write through this module.
+//! Session/profile management: persisted connection settings that the CLI,
+//! GUI, and web front-ends all read/write through this module.
 
 mod forward_spec;
 mod profile;
