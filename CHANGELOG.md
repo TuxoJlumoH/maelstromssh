@@ -14,6 +14,7 @@
 
 - Updated dependencies to their latest compatible versions.
 - Updated the SFTP library to version 4.
+- Updated the desktop GUI toolkit (egui/eframe) to 0.38.
 
 ### Security
 
