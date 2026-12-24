@@ -39,6 +39,11 @@
 
 - Browser UI (`--app` mode): hardened single-instance discovery, launch
   hand-off, tab presence tracking, idle shutdown, and token handling.
+- Browser UI: preserved authentication and jump-host credentials when
+  reconnecting command-line launches, rejected combining `--app` with
+  `--no-browser`, tightened runtime directory permission checks, and improved
+  presence recovery, bell focus tracking, upload cancellation, and
+  default-mode login handling.
 - Updated dependencies to their latest compatible versions.
 - Updated the SFTP library to version 4.
 - Updated the desktop GUI toolkit (egui/eframe) to 0.38.

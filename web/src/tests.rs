@@ -809,18 +809,26 @@ async fn launch_ids_are_one_time_expire_and_cap_at_16() {
 }
 
 #[test]
-fn launch_resolves_relative_paths_in_launcher_and_redacts_public_params() {
+fn launch_and_reconnect_preserve_auth_and_jump_credentials_without_exposing_paths() {
     use maelstromssh_core::config::{AuthMethod, ForwardKind, ProfileStore, Protocol, SshConfig};
 
     let dir = tempfile::tempdir().unwrap();
     let store = ProfileStore::new(dir.path());
-    let ssh_config = SshConfig::default();
+    let ssh_cfg_path = dir.path().join("ssh_config");
+    std::fs::write(
+        &ssh_cfg_path,
+        "Host bastion\n  User jumpuser\n  Port 2222\n  IdentityFile ~/.ssh/jump_key\n",
+    )
+    .unwrap();
+    let ssh_config = SshConfig::from_file(&ssh_cfg_path, dir.path()).unwrap();
     let cwd = dir.path().join("work");
     std::fs::create_dir(&cwd).unwrap();
 
     let args = Args::try_parse_from([
         "maelstromssh-web",
         "alice@example.com",
+        "--auth",
+        "key",
         "-i",
         "keys/id_test",
         "--log",
@@ -836,69 +844,57 @@ fn launch_resolves_relative_paths_in_launcher_and_redacts_public_params() {
         .unwrap();
 
     // Relative identity and log paths were resolved against `cwd`.
-    match &spec.auth {
-        AuthMethod::Auto { identities } => {
-            assert_eq!(
-                identities,
-                &[cwd.join("keys/id_test").display().to_string()]
-            );
+    let expected_key = cwd.join("keys/id_test").display().to_string();
+    assert_eq!(
+        spec.auth,
+        AuthMethod::PublicKey {
+            key_path: expected_key.clone()
         }
-        other => panic!("unexpected auth: {other:?}"),
-    }
+    );
+    assert_eq!(spec.jump.len(), 1);
+    assert_eq!(spec.jump[0].host, "bastion");
+    assert_eq!(spec.jump[0].port, 2222);
+    assert_eq!(spec.jump[0].user, "jumpuser");
+    let jump_auth = spec.jump[0].auth.clone();
+    assert!(matches!(jump_auth, AuthMethod::Auto { ref identities } if !identities.is_empty()));
     assert_eq!(
         spec.log.as_deref(),
         Some(cwd.join("logs/out.log").as_path())
     );
 
-    // Public params include protocol/target/port/jump/forwards/log=true, never local paths.
-    let params = spec.public_params();
-    assert_eq!(params.protocol, Protocol::Ssh);
-    assert_eq!(params.target, "alice@example.com");
-    assert_eq!(params.port, Some(22));
-    assert!(params.jump.as_deref().unwrap().ends_with("@bastion:22"));
-    assert_eq!(params.forwards.len(), 1);
-    assert_eq!(params.forwards[0].kind, ForwardKind::Local);
-    assert!(params.log);
-    let json = serde_json::to_string(&params).unwrap();
-    assert!(!json.contains("id_test"));
-    assert!(!json.contains("out.log"));
+    // Server-side reconnect reference preserves exact auth, jump credentials,
+    // forwards, and custom log path without returning paths to the browser.
+    let app = app();
+    let reconnect_id = app.register_reconnect(spec.clone()).unwrap();
+    assert_eq!(reconnect_id.len(), 32);
+    assert!(reconnect_id.bytes().all(|c| c.is_ascii_hexdigit()));
 
-    // PublicKey auth must not emit auth="key" without an identity path.
-    let key_args = Args::try_parse_from([
-        "maelstromssh-web",
-        "alice@example.com",
-        "--auth",
-        "key",
-        "-i",
-        "keys/id_test",
-    ])
-    .unwrap();
-    let key_spec =
-        crate::launch::resolve_launch_spec_in(&key_args, &store, &ssh_config, Some(&cwd))
-            .unwrap()
-            .unwrap();
-    assert_eq!(key_spec.public_params().auth, None);
+    let restored = app.take_reconnect(&reconnect_id).unwrap();
+    assert!(app.take_reconnect(&reconnect_id).is_none());
+    assert_eq!(restored.protocol, Protocol::Ssh);
+    assert_eq!(
+        restored.auth,
+        AuthMethod::PublicKey {
+            key_path: expected_key
+        }
+    );
+    assert_eq!(restored.jump.len(), 1);
+    assert_eq!(restored.jump[0].auth, jump_auth);
+    assert_eq!(restored.forwards.len(), 1);
+    assert_eq!(restored.forwards[0].kind, ForwardKind::Local);
+    assert_eq!(
+        restored.log.as_deref(),
+        Some(cwd.join("logs/out.log").as_path())
+    );
 
-    // Serial public params preserve device and serial settings.
-    let serial_args = Args::try_parse_from([
-        "maelstromssh-web",
-        "/dev/ttyUSB0",
-        "--serial",
-        "-b",
-        "115200",
-        "--log",
-        "/tmp/serial.log",
-    ])
-    .unwrap();
-    let serial_spec =
-        crate::launch::resolve_launch_spec_in(&serial_args, &store, &ssh_config, Some(&cwd))
-            .unwrap()
-            .unwrap();
-    let serial_params = serial_spec.public_params();
-    assert_eq!(serial_params.protocol, Protocol::Serial);
-    assert_eq!(serial_params.target, "/dev/ttyUSB0");
-    assert_eq!(serial_params.serial.unwrap().baud, 115_200);
-    assert!(serial_params.log);
+    // Reconnect store is bounded at MAX_RECONNECTS (evicts oldest).
+    let mut ids = Vec::new();
+    for _ in 0..=crate::MAX_RECONNECTS {
+        ids.push(app.register_reconnect(spec.clone()).unwrap());
+    }
+    assert_eq!(app.reconnects.lock().unwrap().len(), crate::MAX_RECONNECTS);
+    assert!(app.take_reconnect(&ids[0]).is_none());
+    assert!(app.take_reconnect(ids.last().unwrap()).is_some());
 }
 
 #[test]
@@ -1042,6 +1038,7 @@ fn cli_resolve_launch_spec() {
 #[test]
 fn web_auth_choice_and_connect_deserialization() {
     use crate::api::WebAuthChoice;
+    use crate::conn::In;
     use maelstromssh_core::target::AuthChoice;
 
     let a: WebAuthChoice = serde_json::from_str("\"keyboard_interactive\"").unwrap();
@@ -1050,4 +1047,439 @@ fn web_auth_choice_and_connect_deserialization() {
     assert_eq!(AuthChoice::from(b), AuthChoice::KeyboardInteractive);
     let c: WebAuthChoice = serde_json::from_str("\"password\"").unwrap();
     assert_eq!(AuthChoice::from(c), AuthChoice::Password);
+
+    // Full connect messages deserialize cleanly.
+    let ssh: In = serde_json::from_value(json!({
+        "type": "connect",
+        "target": "alice@example.com",
+        "port": 2222,
+        "auth": "key",
+        "identity": "~/.ssh/id_ed25519",
+        "jump": "bastion:22",
+        "forwards": [{ "kind": "local", "spec": "8080:localhost:80" }],
+        "log": true,
+        "cols": 80,
+        "rows": 24,
+    }))
+    .unwrap();
+    assert!(matches!(ssh, In::Connect { log: true, .. }));
+
+    let serial: In = serde_json::from_value(json!({
+        "type": "connect",
+        "serial": {
+            "device": "/dev/ttyUSB0",
+            "baud": 115200,
+            "data_bits": 8,
+            "parity": "none",
+            "stop_bits": 1,
+            "flow_control": "none",
+        },
+        "cols": 80,
+        "rows": 24,
+    }))
+    .unwrap();
+    assert!(matches!(
+        serial,
+        In::Connect {
+            serial: Some(_),
+            ..
+        }
+    ));
+
+    let launch: In = serde_json::from_value(json!({
+        "type": "connect_launch",
+        "launch": "0123456789abcdef0123456789abcdef",
+        "cols": 100,
+        "rows": 30,
+    }))
+    .unwrap();
+    assert!(matches!(launch, In::ConnectLaunch { .. }));
+
+    let reconnect: In = serde_json::from_value(json!({
+        "type": "connect_reconnect",
+        "reconnect": "fedcba9876543210fedcba9876543210",
+        "cols": 100,
+        "rows": 30,
+    }))
+    .unwrap();
+    assert!(matches!(reconnect, In::ConnectReconnect { .. }));
+
+    // Injected filesystem path in `log` is rejected by strict boolean typing.
+    assert!(
+        serde_json::from_value::<In>(json!({
+            "type": "connect",
+            "target": "alice@example.com",
+            "log": "/tmp/evil.log",
+            "cols": 80,
+            "rows": 24,
+        }))
+        .is_err()
+    );
+}
+
+struct TestWs {
+    stream: tokio::net::TcpStream,
+    buf: Vec<u8>,
+}
+
+impl TestWs {
+    async fn connect(port: u16, path: &str, token: &str) -> Result<Self, StatusCode> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Origin: http://127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Protocol: maelstromssh, token-{token}\r\n\
+             \r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF during WebSocket handshake");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]);
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        buf.drain(..header_end);
+        if status != 101 {
+            return Err(StatusCode::from_u16(status).unwrap());
+        }
+        Ok(Self { stream, buf })
+    }
+
+    async fn send_json(&mut self, value: &Value) {
+        use tokio::io::AsyncWriteExt;
+
+        let payload = value.to_string().into_bytes();
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = vec![0x81u8];
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        self.stream.write_all(&frame).await.unwrap();
+    }
+
+    async fn ensure_len(&mut self, need: usize) -> Option<()> {
+        use tokio::io::AsyncReadExt;
+
+        let mut tmp = [0u8; 4096];
+        while self.buf.len() < need {
+            let n = self.stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+        Some(())
+    }
+
+    async fn recv_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        self.ensure_len(2).await?;
+        let opcode = self.buf[0] & 0x0f;
+        let len_byte = self.buf[1] & 0x7f;
+        let mut offset = 2;
+        let len = if len_byte == 126 {
+            self.ensure_len(4).await?;
+            offset = 4;
+            u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize
+        } else if len_byte == 127 {
+            self.ensure_len(10).await?;
+            offset = 10;
+            u64::from_be_bytes(self.buf[2..10].try_into().unwrap()) as usize
+        } else {
+            len_byte as usize
+        };
+        self.ensure_len(offset + len).await?;
+        let payload = self.buf[offset..offset + len].to_vec();
+        self.buf.drain(..offset + len);
+        Some((opcode, payload))
+    }
+
+    async fn recv_json(&mut self) -> Value {
+        loop {
+            let (opcode, payload) = self.recv_frame().await.expect("expected JSON ws frame");
+            if opcode == 0x1 {
+                return serde_json::from_slice(&payload).unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ws_connect_malformed_forwards_injected_log_launch_replay_and_reconnect() {
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::AsyncWriteExt;
+
+    let token = "a".repeat(64);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = App::new(port, token.clone(), false, None);
+    let server = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+
+    // Local raw TCP target that sends a banner and closes.
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = tcp_listener.local_addr().unwrap().port();
+    let tcp_server = tokio::spawn(async move {
+        while let Ok((mut s, _)) = tcp_listener.accept().await {
+            tokio::spawn(async move {
+                let _ = s.write_all(b"HELLO-BANNER\r\n").await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+        }
+    });
+
+    // 1. Injected log path in `connect` is rejected with `closed`.
+    let mut ws = TestWs::connect(port, "/ws", &token).await.unwrap();
+    ws.send_json(&json!({
+        "type": "connect",
+        "target": "alice@127.0.0.1",
+        "log": "/tmp/evil.log",
+        "cols": 80,
+        "rows": 24,
+    }))
+    .await;
+    let msg = ws.recv_json().await;
+    assert_eq!(msg["type"], "closed");
+    assert!(msg["reason"].as_str().unwrap().contains("bad request"));
+
+    // 2. Malformed forward in `connect` returns `closed`.
+    let mut ws = TestWs::connect(port, "/ws", &token).await.unwrap();
+    ws.send_json(&json!({
+        "type": "connect",
+        "target": "alice@127.0.0.1",
+        "forwards": [{ "kind": "local", "spec": "bogus" }],
+        "cols": 80,
+        "rows": 24,
+    }))
+    .await;
+    let msg = ws.recv_json().await;
+    assert_eq!(msg["type"], "closed");
+
+    // 3. Valid `connect_launch` consumes launch once, returns opaque `reconnect`
+    // without paths, streams output, and writes the custom log file.
+    let log_dir = tempfile::tempdir().unwrap();
+    let log_path = log_dir.path().join("custom-session.log");
+    let spec = crate::launch::LaunchSpec::from_target(
+        maelstromssh_core::target::Target::tcp(
+            maelstromssh_core::config::Protocol::Raw,
+            "127.0.0.1",
+            tcp_port,
+        ),
+        Some(log_path.clone()),
+    );
+    let (launch_id, _) = app.register_launch(spec).unwrap();
+
+    let mut ws = TestWs::connect(port, "/ws", &token).await.unwrap();
+    ws.send_json(&json!({
+        "type": "connect_launch",
+        "launch": launch_id,
+        "cols": 80,
+        "rows": 24,
+    }))
+    .await;
+    let params_msg = ws.recv_json().await;
+    assert_eq!(params_msg["type"], "launch_params");
+    assert!(!params_msg.to_string().contains("custom-session.log"));
+    let reconnect_1 = params_msg["reconnect"].as_str().unwrap().to_string();
+    assert_eq!(reconnect_1.len(), 32);
+
+    let ready_msg = ws.recv_json().await;
+    assert_eq!(ready_msg["type"], "ready");
+
+    let mut saw_banner = false;
+    while let Some((opcode, payload)) = ws.recv_frame().await {
+        if opcode == 0x2 && String::from_utf8_lossy(&payload).contains("HELLO-BANNER") {
+            saw_banner = true;
+        }
+        if opcode == 0x1 {
+            let v: Value = serde_json::from_slice(&payload).unwrap();
+            if v["type"] == "closed" {
+                break;
+            }
+        }
+    }
+    assert!(saw_banner);
+
+    // 4. Replaying the same `launch` id fails.
+    let mut replay_ws = TestWs::connect(port, "/ws", &token).await.unwrap();
+    replay_ws
+        .send_json(&json!({
+            "type": "connect_launch",
+            "launch": launch_id,
+            "cols": 80,
+            "rows": 24,
+        }))
+        .await;
+    let msg = replay_ws.recv_json().await;
+    assert_eq!(msg["type"], "closed");
+    assert!(msg["reason"].as_str().unwrap().contains("expired"));
+
+    // 5. `connect_reconnect` succeeds with rotated reconnect id, and replaying
+    // the consumed reconnect id fails.
+    let mut reconn_ws = TestWs::connect(port, "/ws", &token).await.unwrap();
+    reconn_ws
+        .send_json(&json!({
+            "type": "connect_reconnect",
+            "reconnect": reconnect_1,
+            "cols": 80,
+            "rows": 24,
+        }))
+        .await;
+    let params_2 = reconn_ws.recv_json().await;
+    assert_eq!(params_2["type"], "launch_params");
+    let reconnect_2 = params_2["reconnect"].as_str().unwrap().to_string();
+    assert_ne!(reconnect_2, reconnect_1);
+    let ready_2 = reconn_ws.recv_json().await;
+    assert_eq!(ready_2["type"], "ready");
+    drop(reconn_ws);
+
+    let mut stale_ws = TestWs::connect(port, "/ws", &token).await.unwrap();
+    stale_ws
+        .send_json(&json!({
+            "type": "connect_reconnect",
+            "reconnect": reconnect_1,
+            "cols": 80,
+            "rows": 24,
+        }))
+        .await;
+    let msg = stale_ws.recv_json().await;
+    assert_eq!(msg["type"], "closed");
+    assert!(
+        msg["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no longer available")
+    );
+
+    app.wait_for_sessions(Duration::from_secs(2)).await;
+    let log_text = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log_text.contains("HELLO-BANNER"));
+    let meta = std::fs::symlink_metadata(&log_path).unwrap();
+    assert_eq!(meta.mode() & 0o777, 0o600);
+
+    tcp_server.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn presence_ws_unexpected_disconnect_recovery_and_shutdown_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = "b".repeat(64);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = App::new(port, token.clone(), true, Some(dir.path().to_path_buf()));
+    let redirect = app
+        .create_and_track_redirect(dir.path(), &crate::build_url(port, &token, true, None))
+        .unwrap();
+    assert!(redirect.exists());
+
+    let shutdown = app.shutdown.clone();
+    let server = tokio::spawn(
+        axum::serve(listener, router(app.clone()))
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .into_future(),
+    );
+
+    let active_ws = || app.idle.as_ref().unwrap().lock().unwrap().active_ws();
+
+    // 1. Real upgraded presence socket keeps active_ws == 1.
+    let ws1 = TestWs::connect(port, "/api/presence", &token)
+        .await
+        .unwrap();
+    assert_eq!(active_ws(), 1);
+    assert!(!app.try_begin_idle_drain());
+
+    // 2. Unexpected TCP drop clears active_ws back to 0.
+    drop(ws1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while active_ws() != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 3. Recovery opens a new presence socket (active_ws == 1), then closing
+    // the last tab drops active_ws to 0.
+    let ws2 = TestWs::connect(port, "/api/presence", &token)
+        .await
+        .unwrap();
+    assert_eq!(active_ws(), 1);
+    drop(ws2);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while active_ws() != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 4. Live session + shutdown waits for session completion and cleans up redirect files.
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = tcp_listener.local_addr().unwrap().port();
+    let _tcp_task = tokio::spawn(async move {
+        if let Ok((_s, _)) = tcp_listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+    let log_path = dir.path().join("app-session.log");
+    let spec = crate::launch::LaunchSpec::from_target(
+        maelstromssh_core::target::Target::tcp(
+            maelstromssh_core::config::Protocol::Raw,
+            "127.0.0.1",
+            tcp_port,
+        ),
+        Some(log_path.clone()),
+    );
+    let (launch_id, _) = app.register_launch(spec).unwrap();
+    let mut tab_ws = TestWs::connect(port, "/ws", &token).await.unwrap();
+    tab_ws
+        .send_json(&json!({
+            "type": "connect_launch",
+            "launch": launch_id,
+            "cols": 80,
+            "rows": 24,
+        }))
+        .await;
+    assert_eq!(tab_ws.recv_json().await["type"], "launch_params");
+    assert_eq!(tab_ws.recv_json().await["type"], "ready");
+    assert_eq!(*app.active_sessions.borrow(), 1);
+
+    app.begin_shutdown();
+    app.wait_for_sessions(Duration::from_secs(2)).await;
+    assert_eq!(*app.active_sessions.borrow(), 0);
+    assert!(log_path.exists());
+
+    app.cleanup_redirects();
+    assert!(!redirect.exists());
+
+    let _ = server.await;
 }

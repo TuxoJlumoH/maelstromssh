@@ -10,7 +10,7 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use maelstromssh_core::config::{
     AuthMethod, FlowControl, ForwardKind, ForwardRule, Parity, ProfileStore, Protocol,
-    SerialSettings, SshConfig, forward_spec, parse_forward,
+    SerialSettings, SshConfig, parse_forward,
 };
 use maelstromssh_core::paths::expand_tilde;
 use maelstromssh_core::target::{JumpHost, Target, TargetArgs};
@@ -96,29 +96,12 @@ pub struct LaunchSpec {
     pub log: Option<PathBuf>,
 }
 
-/// Public connection parameters returned when `ConnectLaunch` consumes a
-/// launch id, so the browser's Reconnect button can reconnect without seeing
-/// local filesystem paths (such as `--identity` or custom `--log`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PublicLaunchParams {
-    pub protocol: Protocol,
-    pub target: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auth: Option<crate::api::WebAuthChoice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub jump: Option<String>,
-    pub forwards: Vec<LaunchForwardParam>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub serial: Option<SerialSettings>,
-    pub log: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LaunchForwardParam {
-    pub kind: ForwardKind,
-    pub spec: String,
+/// Server-side reconnect entry retaining the full resolved [`LaunchSpec`]
+/// (including authentication, jump-host credentials, and custom `--log` path)
+/// behind an opaque random reference.
+pub struct ReconnectEntry {
+    pub spec: LaunchSpec,
+    pub created: Instant,
 }
 
 impl LaunchSpec {
@@ -165,68 +148,6 @@ impl LaunchSpec {
             warnings: Vec::new(),
         }
         .label()
-    }
-
-    /// Public parameters safe to send to the browser for Reconnect.
-    /// Custom `--log` paths are collapsed to `log: true` (default log folder
-    /// on reconnect) and `--identity` paths are omitted.
-    pub fn public_params(&self) -> PublicLaunchParams {
-        let log = self.log.is_some();
-        if self.protocol == Protocol::Serial {
-            return PublicLaunchParams {
-                protocol: Protocol::Serial,
-                target: self.host.clone(),
-                port: None,
-                auth: None,
-                jump: None,
-                forwards: Vec::new(),
-                serial: self.serial,
-                log,
-            };
-        }
-        if self.protocol.is_tcp() {
-            return PublicLaunchParams {
-                protocol: self.protocol,
-                target: self.host.clone(),
-                port: Some(self.port),
-                auth: None,
-                jump: None,
-                forwards: Vec::new(),
-                serial: None,
-                log,
-            };
-        }
-        let auth = match self.auth {
-            AuthMethod::Password => Some(crate::api::WebAuthChoice::Password),
-            AuthMethod::Agent => Some(crate::api::WebAuthChoice::Agent),
-            AuthMethod::KeyboardInteractive => Some(crate::api::WebAuthChoice::KeyboardInteractive),
-            AuthMethod::Auto { .. } | AuthMethod::PublicKey { .. } => None,
-        };
-        let jump = (!self.jump.is_empty()).then(|| {
-            self.jump
-                .iter()
-                .map(|j| format!("{}@{}:{}", j.user, j.host, j.port))
-                .collect::<Vec<_>>()
-                .join(",")
-        });
-        let forwards = self
-            .forwards
-            .iter()
-            .map(|f| LaunchForwardParam {
-                kind: f.kind,
-                spec: forward_spec(f),
-            })
-            .collect();
-        PublicLaunchParams {
-            protocol: Protocol::Ssh,
-            target: format!("{}@{}", self.user, self.host),
-            port: Some(self.port),
-            auth,
-            jump,
-            forwards,
-            serial: None,
-            log,
-        }
     }
 }
 

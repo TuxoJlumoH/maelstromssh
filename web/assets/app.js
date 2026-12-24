@@ -56,6 +56,7 @@ const token = () => tokenStorage().getItem(TOKEN_KEY) || "";
 /// Shown when there is no valid token (e.g. opened without a link).
 /// Only forgets `refused`, not a newer token another tab stored meanwhile.
 function needLink(refused) {
+  clearPresenceRetry();
   if (token() === refused) tokenStorage().removeItem(TOKEN_KEY);
   if (!$("#server-gone").hidden) return;
   $("#welcome").replaceChildren(
@@ -71,6 +72,7 @@ function hasOpenWebSocket() {
 }
 
 function showServerGone(statusText = "") {
+  clearPresenceRetry();
   for (const d of document.querySelectorAll("dialog[open]")) d.close("cancel");
   const status = $("#server-gone-status");
   status.textContent = statusText;
@@ -90,6 +92,7 @@ async function probeServerOnce() {
   probingServer = true;
   try {
     await api("GET", "/api/hosts");
+    if (isAppMode() && token() && !presenceWs) schedulePresenceRetry();
   } catch (_) {
     // api() shows the server-gone overlay when no WebSockets remain open.
   } finally {
@@ -112,7 +115,7 @@ async function api(method, url, body) {
     throw err;
   }
   if (response.status === 401) {
-    if (used) {
+    if (used && isAppMode()) {
       if (token() === used) tokenStorage().removeItem(TOKEN_KEY);
       if (!hasOpenWebSocket()) showServerGone();
     } else {
@@ -309,7 +312,7 @@ function updateDocumentTitle() {
 }
 
 function clearSelectedBell() {
-  if (!document.hidden && selected && selected.hasBell) {
+  if (!document.hidden && document.hasFocus() && selected && selected.hasBell) {
     selected.hasBell = false;
     updateDocumentTitle();
   }
@@ -432,7 +435,7 @@ class Tab {
     // shell's window title goes into the tooltip.
     this.term.onTitleChange((t) => { this.button.title = t ? `${title} — ${t}` : title; });
     this.term.onBell(() => {
-      if (this !== selected || document.hidden) {
+      if (this !== selected || document.hidden || !document.hasFocus()) {
         this.hasBell = true;
         updateDocumentTitle();
       }
@@ -525,6 +528,8 @@ class Tab {
     ws.onopen = () => {
       if (this.target.launch) {
         this.sendJson({ type: "connect_launch", launch: this.target.launch, cols: this.term.cols, rows: this.term.rows });
+      } else if (this.target.reconnect) {
+        this.sendJson({ type: "connect_reconnect", reconnect: this.target.reconnect, cols: this.term.cols, rows: this.term.rows });
       } else {
         this.sendJson({ type: "connect", ...this.target, cols: this.term.cols, rows: this.term.rows });
       }
@@ -590,24 +595,10 @@ class Tab {
         this.warnings.hidden = false;
         break;
       case "launch_params": {
-        const c = msg.connect;
-        if (c.protocol === "serial") {
-          this.target = { serial: { device: c.target, ...c.serial }, log: c.log || undefined };
+        this.target = msg.reconnect ? { reconnect: msg.reconnect } : { launch: this.target.launch };
+        if (msg.protocol && msg.protocol !== "ssh") {
           this.filesButton.hidden = true;
           this.forwardsButton.hidden = true;
-        } else if (c.protocol === "telnet" || c.protocol === "raw") {
-          this.target = { tcp: { protocol: c.protocol, host: c.target, port: c.port }, log: c.log || undefined };
-          this.filesButton.hidden = true;
-          this.forwardsButton.hidden = true;
-        } else {
-          this.target = {
-            target: c.target,
-            port: c.port ?? undefined,
-            auth: c.auth ?? undefined,
-            jump: c.jump ?? undefined,
-            forwards: c.forwards?.length ? c.forwards : undefined,
-            log: c.log || undefined,
-          };
         }
         break;
       }
@@ -910,7 +901,10 @@ class Tab {
     return new Promise((resolve) => {
       const xhr = new XMLHttpRequest();
       const startedAt = performance.now();
-      cancelBtn.addEventListener("click", () => xhr.abort());
+      let bodySent = false;
+      cancelBtn.addEventListener("click", () => {
+        if (!bodySent) xhr.abort();
+      });
       this.uploads.add(xhr);
       xhr.onloadend = () => this.uploads.delete(xhr);
       xhr.open("PUT", `/api/conn/${this.conn}/upload?path=${encodeURIComponent(path)}`);
@@ -922,6 +916,12 @@ class Tab {
         const elapsed = (performance.now() - startedAt) / 1000;
         const speed = elapsed > 0.2 ? ` · ${formatSize(Math.round(e.loaded / elapsed))}/s` : "";
         label.textContent = `Uploading ${file.name} — ${formatSize(e.loaded)} / ${formatSize(e.total)} (${pct}%)${speed}`;
+      };
+      xhr.upload.onload = () => {
+        bodySent = true;
+        cancelBtn.disabled = true;
+        cancelBtn.title = "Finishing on server…";
+        label.textContent = `Finishing ${file.name} on server…`;
       };
       const fail = (message) => {
         row.classList.add("failed");
@@ -939,7 +939,7 @@ class Tab {
         }
       };
       xhr.onerror = () => fail("upload failed");
-      xhr.onabort = () => fail("cancelled");
+      xhr.onabort = () => fail(bodySent ? "aborted after sending (server may have saved file)" : "cancelled");
       xhr.send(file);
     });
   }
@@ -1035,7 +1035,7 @@ function select(tab) {
   }
   if (tab) {
     tab.setActivity(false);
-    if (!document.hidden) tab.hasBell = false;
+    if (!document.hidden && document.hasFocus()) tab.hasBell = false;
     requestAnimationFrame(() => {
       tab.refit();
       if (tab.live) tab.term.focus();
@@ -1049,15 +1049,41 @@ function select(tab) {
 
 let profiles = [];
 let presenceWs = null;
+let presenceRetryTimer = null;
+let presenceRetryAttempts = 0;
+const MAX_PRESENCE_RETRIES = 6;
+
+function clearPresenceRetry() {
+  if (presenceRetryTimer !== null) {
+    clearTimeout(presenceRetryTimer);
+    presenceRetryTimer = null;
+  }
+}
+
+function schedulePresenceRetry() {
+  if (presenceRetryTimer !== null || presenceWs || !isAppMode() || !token() || !$("#server-gone").hidden) return;
+  if (presenceRetryAttempts >= MAX_PRESENCE_RETRIES) return;
+  const delay = Math.min(30000, 500 * (2 ** presenceRetryAttempts));
+  presenceRetryAttempts += 1;
+  presenceRetryTimer = setTimeout(() => {
+    presenceRetryTimer = null;
+    startPresence();
+  }, delay);
+}
 
 function startPresence() {
-  if (presenceWs || !isAppMode() || !token()) return;
+  if (presenceWs || !isAppMode() || !token() || !$("#server-gone").hidden) return;
+  clearPresenceRetry();
   const ws = new WebSocket(`ws://${location.host}/api/presence`, ["maelstromssh", `token-${token()}`]);
   presenceWs = ws;
+  ws.onopen = () => {
+    if (presenceWs === ws) presenceRetryAttempts = 0;
+  };
   ws.onclose = () => {
     if (presenceWs === ws) {
       presenceWs = null;
       if (!hasOpenWebSocket()) probeServerOnce();
+      else schedulePresenceRetry();
     }
   };
 }
@@ -1703,6 +1729,7 @@ $("#server-gone-retry").addEventListener("click", async () => {
     }
     hideServerGone();
     for (const b of document.querySelectorAll("#sidebar button")) b.disabled = false;
+    presenceRetryAttempts = 0;
     startPresence();
     loadHosts();
     loadSshKeys();

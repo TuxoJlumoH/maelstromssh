@@ -26,7 +26,14 @@ const SOCK_FILE: &str = "web-app.sock";
 const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const LAUNCHER_STARTUP_WAIT: Duration = Duration::from_secs(3);
-const LAUNCHER_DRAIN_WAIT: Duration = Duration::from_secs(7);
+/// Must cover the full `--app` server shutdown budget (HTTP graceful drain +
+/// session shutdown + control socket teardown + margin).
+pub(crate) const LAUNCHER_DRAIN_WAIT: Duration = Duration::from_secs(
+    crate::GRACEFUL_SHUTDOWN_WAIT.as_secs()
+        + crate::SESSION_SHUTDOWN_WAIT.as_secs()
+        + crate::CONTROL_SHUTDOWN_WAIT.as_secs()
+        + 2,
+);
 const RETRY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Exclusive `flock` guard on `web-app.lock` held for the entire server
@@ -93,10 +100,7 @@ impl ControlResponse {
 /// Outcome of trying to become the `--app` server or hand off to a running one.
 pub enum AcquireOrHandoff {
     Server(LockGuard),
-    HandedOff {
-        redirect: Option<PathBuf>,
-        port: Option<u16>,
-    },
+    HandedOff { redirect: Option<PathBuf> },
 }
 
 /// Effective UID of the current process.
@@ -138,6 +142,13 @@ pub fn runtime_dir_from(xdg_runtime_dir: Option<&OsStr>, temp_dir: &Path) -> Res
                 bail!(
                     "XDG_RUNTIME_DIR {} is not owned by current user",
                     xdg_path.display()
+                );
+            }
+            if (meta.mode() & 0o077) != 0 {
+                bail!(
+                    "XDG_RUNTIME_DIR {} has unsafe permissions ({:04o})",
+                    xdg_path.display(),
+                    meta.mode() & 0o7777
                 );
             }
             xdg_path.join("maelstromssh")
@@ -302,11 +313,15 @@ pub async fn serve_control_socket(
     }
 }
 
+fn is_peer_authorized(peer_uid: u32, expected_uid: u32) -> bool {
+    peer_uid == expected_uid
+}
+
 async fn handle_control_connection(app: Arc<App>, mut stream: UnixStream) {
     let Ok(cred) = stream.peer_cred() else {
         return;
     };
-    if cred.uid() != current_uid() {
+    if !is_peer_authorized(cred.uid(), current_uid()) {
         return;
     }
 
@@ -351,6 +366,9 @@ fn process_control_request(app: &Arc<App>, req: ControlRequest) -> ControlRespon
     if !app.try_admit_control() {
         return ControlResponse::draining();
     }
+    if req.no_browser {
+        return ControlResponse::error("--no-browser cannot be used with --app");
+    }
     if let Some(req_port) = req.port
         && req_port != app.port
     {
@@ -360,20 +378,12 @@ fn process_control_request(app: &Arc<App>, req: ControlRequest) -> ControlRespon
         ));
     }
     let launch_id = match req.launch {
-        Some(spec) if !req.no_browser => match app.register_launch(spec) {
+        Some(spec) => match app.register_launch(spec) {
             Ok((id, _title)) => Some(id),
             Err(e) => return ControlResponse::error(e.to_string()),
         },
-        _ => None,
+        None => None,
     };
-    if req.no_browser {
-        return ControlResponse {
-            redirect: None,
-            port: Some(app.port),
-            error: None,
-            draining: false,
-        };
-    }
     let Some(dir) = app.runtime_dir.as_deref() else {
         return ControlResponse::error("runtime directory is not configured");
     };
@@ -503,7 +513,6 @@ pub async fn acquire_or_handoff(dir: &Path, req: &ControlRequest) -> Result<Acqu
                 } else {
                     return Ok(AcquireOrHandoff::HandedOff {
                         redirect: resp.redirect.map(PathBuf::from),
-                        port: resp.port,
                     });
                 }
             }
@@ -558,6 +567,7 @@ mod tests {
     #[test]
     fn runtime_dir_from_validates_xdg_and_falls_back_to_temp() {
         let xdg = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(xdg.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let temp = tempfile::tempdir().unwrap();
         let uid = current_uid();
 
@@ -710,5 +720,192 @@ mod tests {
         cancel.cancel();
         let _ = server_task.await;
         app.cleanup_redirects();
+    }
+
+    #[test]
+    fn runtime_dir_from_rejects_insecure_parent_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        for mode in [0o777, 0o775, 0o755, 0o770] {
+            let xdg = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(xdg.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                runtime_dir_from(Some(xdg.path().as_os_str()), temp.path()).is_err(),
+                "expected mode {mode:04o} to be rejected"
+            );
+        }
+
+        let private_xdg = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(private_xdg.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        assert!(runtime_dir_from(Some(private_xdg.path().as_os_str()), temp.path()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn control_socket_rejects_no_browser_and_oversized_requests() {
+        use clap::Parser;
+
+        assert!(
+            crate::Args::try_parse_from(["maelstromssh-web", "--app", "--no-browser"]).is_err()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = ensure_private_dir(&dir.path().join("rt"), current_uid()).unwrap();
+        let lock = try_acquire_lock(&runtime).unwrap().unwrap();
+        let listener = bind_control_socket(&runtime, &lock).unwrap();
+
+        let token = "a".repeat(64);
+        let app = App::new(18023, token, true, Some(runtime.clone()));
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(serve_control_socket(app.clone(), listener, cancel.clone()));
+
+        // Control request with no_browser=true is rejected without registering launch or redirect.
+        let spec = crate::launch::LaunchSpec::from_target(
+            maelstromssh_core::target::Target::tcp(
+                maelstromssh_core::config::Protocol::Telnet,
+                "switch.lan",
+                23,
+            ),
+            None,
+        );
+        let resp = match send_control_request(
+            &socket_path(&runtime),
+            &ControlRequest {
+                launch: Some(spec),
+                port: None,
+                no_browser: true,
+            },
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(ControlConnectError::Transient(e) | ControlConnectError::Fatal(e)) => {
+                panic!("control request failed: {e}");
+            }
+        };
+        assert!(resp.error.unwrap().contains("--no-browser"));
+        assert!(resp.redirect.is_none());
+        assert!(app.launches.lock().unwrap().is_empty());
+
+        // Oversized request (> MAX_CONTROL_LINE_BYTES) is rejected cleanly.
+        let mut raw_stream = UnixStream::connect(socket_path(&runtime)).await.unwrap();
+        let mut big = vec![b'x'; MAX_CONTROL_LINE_BYTES + 128];
+        big.push(b'\n');
+        raw_stream.write_all(&big).await.unwrap();
+        raw_stream.flush().await.unwrap();
+        let mut line = String::new();
+        let mut reader = BufReader::new(&mut raw_stream);
+        reader.read_line(&mut line).await.unwrap();
+        let err_resp: ControlResponse = serde_json::from_str(&line).unwrap();
+        assert!(err_resp.error.unwrap().contains("too large"));
+
+        cancel.cancel();
+        let _ = server_task.await;
+        app.cleanup_redirects();
+    }
+
+    #[tokio::test]
+    async fn concurrent_launchers_one_becomes_server_others_hand_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = ensure_private_dir(&dir.path().join("rt"), current_uid()).unwrap();
+        let cancel = CancellationToken::new();
+        let token = "b".repeat(64);
+        let mut handles = Vec::new();
+
+        for _ in 0..6 {
+            let rt = runtime.clone();
+            let tok = token.clone();
+            let cancel = cancel.clone();
+            handles.push(tokio::spawn(async move {
+                let req = ControlRequest {
+                    launch: None,
+                    port: None,
+                    no_browser: false,
+                };
+                match acquire_or_handoff(&rt, &req).await.unwrap() {
+                    AcquireOrHandoff::Server(lock) => {
+                        let listener = bind_control_socket(&rt, &lock).unwrap();
+                        let app = App::new(18024, tok, true, Some(rt));
+                        let task =
+                            tokio::spawn(serve_control_socket(app.clone(), listener, cancel));
+                        Ok((app, lock, task))
+                    }
+                    AcquireOrHandoff::HandedOff { redirect } => Err(redirect.unwrap()),
+                }
+            }));
+        }
+
+        let mut servers = Vec::new();
+        let mut handoffs = Vec::new();
+        for h in handles {
+            match h.await.unwrap() {
+                Ok(server) => servers.push(server),
+                Err(path) => handoffs.push(path),
+            }
+        }
+        assert_eq!(servers.len(), 1);
+        assert_eq!(handoffs.len(), 5);
+        for path in &handoffs {
+            assert!(path.exists());
+        }
+
+        cancel.cancel();
+        for (app, lock, task) in servers {
+            let _ = task.await;
+            app.cleanup_redirects();
+            drop(lock);
+        }
+    }
+
+    #[tokio::test]
+    async fn draining_server_lets_relaunch_acquire_lock_after_shutdown() {
+        assert!(
+            LAUNCHER_DRAIN_WAIT
+                > crate::GRACEFUL_SHUTDOWN_WAIT
+                    + crate::SESSION_SHUTDOWN_WAIT
+                    + crate::CONTROL_SHUTDOWN_WAIT
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = ensure_private_dir(&dir.path().join("rt"), current_uid()).unwrap();
+        let lock = try_acquire_lock(&runtime).unwrap().unwrap();
+        let listener = bind_control_socket(&runtime, &lock).unwrap();
+        let app = App::new(18025, "c".repeat(64), true, Some(runtime.clone()));
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(serve_control_socket(app.clone(), listener, cancel.clone()));
+
+        app.begin_shutdown();
+
+        let rt = runtime.clone();
+        let relaunch = tokio::spawn(async move {
+            let req = ControlRequest {
+                launch: None,
+                port: None,
+                no_browser: false,
+            };
+            acquire_or_handoff(&rt, &req).await
+        });
+
+        // Give the relauncher time to observe `draining: true` and wait.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!relaunch.is_finished());
+
+        cancel.cancel();
+        let _ = server_task.await;
+        let _ = std::fs::remove_file(socket_path(&runtime));
+        drop(lock);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(3), relaunch)
+            .await
+            .expect("relaunch should succeed once draining server releases lock")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, AcquireOrHandoff::Server(_)));
+    }
+
+    #[test]
+    fn peer_credential_check_rejects_foreign_uid() {
+        let uid = current_uid();
+        assert!(is_peer_authorized(uid, uid));
+        assert!(!is_peer_authorized(uid.wrapping_add(1), uid));
     }
 }

@@ -202,8 +202,9 @@ enum Input {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum In {
+pub(crate) enum In {
     Connect {
         #[serde(default)]
         target: Option<String>,
@@ -236,6 +237,11 @@ enum In {
         cols: u32,
         rows: u32,
     },
+    ConnectReconnect {
+        reconnect: String,
+        cols: u32,
+        rows: u32,
+    },
     Answer {
         id: u64,
         #[serde(default)]
@@ -265,14 +271,16 @@ enum In {
 }
 
 #[derive(Deserialize)]
-struct SerialForm {
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct SerialForm {
     device: String,
     #[serde(flatten)]
     settings: SerialSettings,
 }
 
 #[derive(Deserialize)]
-struct TcpForm {
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct TcpForm {
     protocol: Protocol,
     host: String,
     #[serde(default)]
@@ -280,8 +288,9 @@ struct TcpForm {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
 #[serde(tag = "op", rename_all = "snake_case")]
-enum SftpOp {
+pub(crate) enum SftpOp {
     List { path: String },
     Mkdir { path: String },
     Remove { path: String, dir: bool },
@@ -471,7 +480,7 @@ async fn run(app: Arc<App>, socket: WebSocket, _ws_guard: WsGuard) {
                     reply(&out, id, Err(format!("bad request: {e}")));
                 } else if matches!(
                     message.get("type").and_then(Value::as_str),
-                    Some("connect" | "connect_launch")
+                    Some("connect" | "connect_launch" | "connect_reconnect")
                 ) {
                     send(
                         &out,
@@ -542,30 +551,44 @@ async fn run(app: Arc<App>, socket: WebSocket, _ws_guard: WsGuard) {
                 )));
             }
             In::ConnectLaunch { launch, cols, rows } => {
-                let (Some(input), Some(term)) = (input_rx.take(), term_tx.take()) else {
-                    continue; // already connecting
-                };
-                let prompter = Arc::new(WebPrompter {
-                    out: out.clone(),
-                    pending: pending.clone(),
-                    next: AtomicU64::new(1),
-                });
-                let tab = Tab {
-                    term,
-                    log: false,
-                    input,
-                    cancel: cancel.clone(),
-                };
-                let session_guard = app.enter_session();
-                session_task = Some(tokio::spawn(run_session(
-                    app.clone(),
-                    Request::Launch(launch),
-                    (cols, rows),
-                    prompter,
-                    tab,
-                    conn.clone(),
-                    session_guard,
-                )));
+                if let (Some(input), Some(term)) = (input_rx.take(), term_tx.take()) {
+                    session_task = Some(spawn_session(
+                        &app,
+                        Request::Launch(launch),
+                        (cols, rows),
+                        &out,
+                        &pending,
+                        Tab {
+                            term,
+                            log: false,
+                            input,
+                            cancel: cancel.clone(),
+                        },
+                        &conn,
+                    ));
+                }
+            }
+            In::ConnectReconnect {
+                reconnect,
+                cols,
+                rows,
+            } => {
+                if let (Some(input), Some(term)) = (input_rx.take(), term_tx.take()) {
+                    session_task = Some(spawn_session(
+                        &app,
+                        Request::Reconnect(reconnect),
+                        (cols, rows),
+                        &out,
+                        &pending,
+                        Tab {
+                            term,
+                            log: false,
+                            input,
+                            cancel: cancel.clone(),
+                        },
+                        &conn,
+                    ));
+                }
             }
             In::Answer { id, value } => {
                 let tx = lock(&pending).as_mut().and_then(|m| m.remove(&id));
@@ -643,6 +666,32 @@ async fn run(app: Arc<App>, socket: WebSocket, _ws_guard: WsGuard) {
     writer.abort();
 }
 
+fn spawn_session(
+    app: &Arc<App>,
+    request: Request,
+    size: (u32, u32),
+    out: &OutTx,
+    pending: &Pending,
+    tab: Tab,
+    conn: &Arc<OnceLock<Arc<Conn>>>,
+) -> tokio::task::JoinHandle<()> {
+    let prompter = Arc::new(WebPrompter {
+        out: out.clone(),
+        pending: pending.clone(),
+        next: AtomicU64::new(1),
+    });
+    let session_guard = app.enter_session();
+    tokio::spawn(run_session(
+        app.clone(),
+        request,
+        size,
+        prompter,
+        tab,
+        conn.clone(),
+        session_guard,
+    ))
+}
+
 fn reply(out: &OutTx, id: u64, result: Result<Value, String>) {
     let msg = match result {
         Ok(data) => json!({ "type": "reply", "id": id, "ok": true, "data": data }),
@@ -708,6 +757,22 @@ enum Request {
     Direct(Target),
     /// A one-time launch spec resolved on the server from CLI flags.
     Launch(String),
+    /// An opaque reconnect reference retaining resolved CLI launch settings.
+    Reconnect(String),
+}
+
+/// Sends an opaque reconnect reference to the browser without exposing any
+/// resolved local filesystem paths (such as `--identity` or `--log`).
+fn send_reconnect_params(app: &App, out: &OutTx, spec: &crate::launch::LaunchSpec) {
+    let reconnect = app.register_reconnect(spec.clone()).ok();
+    send(
+        out,
+        json!({
+            "type": "launch_params",
+            "protocol": spec.protocol,
+            "reconnect": reconnect,
+        }),
+    );
 }
 
 /// Connects, runs the shell until it exits or the tab closes, then cleans up.
@@ -758,8 +823,14 @@ async fn run_session(
             let Some(spec) = app.take_launch(&id) else {
                 return closed("The launch link has expired or was already used.".into());
             };
-            let params = spec.public_params();
-            send(&out, json!({ "type": "launch_params", "connect": params }));
+            send_reconnect_params(&app, &out, &spec);
+            spec.into_parts()
+        }
+        Request::Reconnect(id) => {
+            let Some(spec) = app.take_reconnect(&id) else {
+                return closed("The reconnect session is no longer available.".into());
+            };
+            send_reconnect_params(&app, &out, &spec);
             spec.into_parts()
         }
     };

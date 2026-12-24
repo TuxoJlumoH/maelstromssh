@@ -187,7 +187,7 @@ pub struct ProfileForm {
     original: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct ForwardForm {
     pub kind: ForwardKind,
     pub spec: String,

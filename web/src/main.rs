@@ -40,14 +40,20 @@ const LAUNCH_LIFETIME: Duration = Duration::from_secs(300);
 /// Maximum number of unconsumed launch specs queued on the server.
 pub const MAX_PENDING_LAUNCHES: usize = 16;
 
+/// Maximum number of opaque reconnect references kept on the server.
+pub const MAX_RECONNECTS: usize = 64;
+
 /// Tried first when `--port` is not given; a free port is used if that is taken.
 const DEFAULT_PORT: u16 = 8022;
 
 /// Maximum time waited for graceful HTTP server shutdown after cancellation.
-const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 /// Maximum time waited for active session tasks to finish and close logs.
-const SESSION_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const SESSION_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// Maximum time waited for the control socket accept task to stop on shutdown.
+pub(crate) const CONTROL_SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -60,7 +66,7 @@ pub struct Args {
     #[arg(short, long)]
     pub port: Option<u16>,
     /// Only print the link; do not open a browser.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "app")]
     pub no_browser: bool,
     /// Launch as a desktop app: reuse a running instance and exit automatically
     /// after the browser closes.
@@ -128,6 +134,8 @@ pub struct App {
     pub tickets: Mutex<HashMap<String, api::Ticket>>,
     /// One-time CLI startup launch specs (see `launch`).
     pub launches: Mutex<HashMap<String, launch::LaunchEntry>>,
+    /// Opaque reconnect references preserving CLI-resolved auth/jump/log specs.
+    pub reconnects: Mutex<HashMap<String, launch::ReconnectEntry>>,
     /// Count of active spawned session tasks so shutdown can wait for logs to close.
     pub active_sessions: tokio::sync::watch::Sender<usize>,
 }
@@ -186,6 +194,7 @@ impl App {
             next_id: AtomicU64::new(1),
             tickets: Mutex::default(),
             launches: Mutex::default(),
+            reconnects: Mutex::default(),
             active_sessions,
         })
     }
@@ -225,6 +234,34 @@ impl App {
         launches
             .remove(id)
             .filter(|entry| entry.expires > now)
+            .map(|entry| entry.spec)
+    }
+
+    /// Stores a resolved launch spec under a fresh opaque reconnect id so the
+    /// browser's Reconnect button can reproduce exact credentials without
+    /// receiving local filesystem paths.
+    pub fn register_reconnect(&self, spec: launch::LaunchSpec) -> Result<String> {
+        let id = auth::new_launch_id()?;
+        let now = Instant::now();
+        let mut reconnects = self.reconnects.lock().unwrap_or_else(|p| p.into_inner());
+        if reconnects.len() >= MAX_RECONNECTS
+            && let Some(oldest) = reconnects
+                .iter()
+                .min_by_key(|(_, e)| e.created)
+                .map(|(k, _)| k.clone())
+        {
+            reconnects.remove(&oldest);
+        }
+        reconnects.insert(id.clone(), launch::ReconnectEntry { spec, created: now });
+        Ok(id)
+    }
+
+    /// Consumes a reconnect reference once; callers rotate to a fresh id.
+    pub fn take_reconnect(&self, id: &str) -> Option<launch::LaunchSpec> {
+        self.reconnects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id)
             .map(|entry| entry.spec)
     }
 
@@ -424,22 +461,21 @@ async fn run_default_mode(args: &Args, launch_spec: Option<launch::LaunchSpec>) 
 }
 
 async fn run_app_mode(args: &Args, launch_spec: Option<launch::LaunchSpec>) -> Result<()> {
+    if args.no_browser {
+        anyhow::bail!("--no-browser cannot be used with --app");
+    }
     let runtime_dir = instance::runtime_dir()?;
     let mut req = instance::ControlRequest {
         launch: launch_spec,
         port: args.port,
-        no_browser: args.no_browser,
+        no_browser: false,
     };
 
     let lock = match instance::acquire_or_handoff(&runtime_dir, &req).await? {
         instance::AcquireOrHandoff::Server(lock) => lock,
-        instance::AcquireOrHandoff::HandedOff { redirect, port } => {
-            if !args.no_browser {
-                if let Some(path) = redirect {
-                    spawn_xdg_open(&path);
-                }
-            } else if let Some(port) = port {
-                println!("MaelstromSSH web UI running on 127.0.0.1:{port}");
+        instance::AcquireOrHandoff::HandedOff { redirect } => {
+            if let Some(path) = redirect {
+                spawn_xdg_open(&path);
             }
             return Ok(());
         }
@@ -457,12 +493,10 @@ async fn run_app_mode(args: &Args, launch_spec: Option<launch::LaunchSpec>) -> R
     println!("MaelstromSSH web UI running on 127.0.0.1:{port}");
     println!("Only this machine can connect; exits automatically after the browser closes.");
 
-    if !args.no_browser {
-        let url = build_url(port, &app.token, true, launch_id.as_deref());
-        match app.create_and_track_redirect(&runtime_dir, &url) {
-            Ok(path) => spawn_xdg_open(&path),
-            Err(e) => eprintln!("Could not open a browser ({e})."),
-        }
+    let url = build_url(port, &app.token, true, launch_id.as_deref());
+    match app.create_and_track_redirect(&runtime_dir, &url) {
+        Ok(path) => spawn_xdg_open(&path),
+        Err(e) => eprintln!("Could not open a browser ({e})."),
     }
 
     let mut terminate = signal(SignalKind::terminate()).context("SIGTERM handler")?;
@@ -516,7 +550,7 @@ async fn run_app_mode(args: &Args, launch_spec: Option<launch::LaunchSpec>) -> R
     app.begin_shutdown();
     app.wait_for_sessions(SESSION_SHUTDOWN_WAIT).await;
     sock_cancel.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(1), sock_task).await;
+    let _ = tokio::time::timeout(CONTROL_SHUTDOWN_WAIT, sock_task).await;
     let _ = std::fs::remove_file(instance::socket_path(&runtime_dir));
     app.cleanup_redirects();
     drop(lock);
