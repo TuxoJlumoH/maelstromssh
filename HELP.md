@@ -1,11 +1,12 @@
 # MaelstromSSH — Help & Reference
 
-A Rust SSH/SFTP client with four front-ends (`maelstromssh` CLI, `maelstromssh-tui`
-terminal UI, `maelstromssh-gui` graphical UI, `maelstromssh-web` browser UI) all
-driven by one UI-agnostic engine (`maelstromssh-core`).
+A Rust SSH/SFTP client with three front-ends (`maelstromssh` CLI, `maelstromssh-gui`
+graphical UI, `maelstromssh-web` browser UI, which replaces the former
+`maelstromssh-tui` terminal UI) all driven by one UI-agnostic engine
+(`maelstromssh-core`).
 
 - Workspace: the repository root (`maelstromssh/`)
-- Crates: `core/` (library), `cli/`, `tui/`, `gui/`, `web/` (binaries)
+- Crates: `core/` (library), `cli/`, `gui/`, `web/` (binaries)
 - Config dir: `~/.config/maelstromssh/profiles/*.toml`
 
 ---
@@ -14,7 +15,7 @@ driven by one UI-agnostic engine (`maelstromssh-core`).
 
 ```bash
 cd maelstromssh
-cargo build --release            # builds all four binaries
+cargo build --release            # builds all three binaries
 cargo test --workspace           # run the test suite
 ```
 
@@ -327,13 +328,14 @@ percentage, and speed) is printed to stderr.
 
 ---
 
-## 4. TUI — `maelstromssh-tui`
+## 4. GUI — `maelstromssh-gui`
 
-Full-screen terminal UI (`ratatui`). Same flags as the GUI; auth/password
-prompts happen on the ordinary terminal before the TUI takes over.
+Graphical window (`egui`/`eframe`). Authentication (password/passphrase/2FA
+prompts and host-key confirmation) happens **inside the window**, so it can be
+launched from a desktop menu without a terminal.
 
 ```
-maelstromssh-tui [TARGET] [OPTIONS]
+maelstromssh-gui [TARGET] [OPTIONS]
 ```
 
 | Argument / flag | Description |
@@ -349,45 +351,6 @@ maelstromssh-tui [TARGET] [OPTIONS]
 | `--raw` | Open a raw TCP connection (requires `-p`). |
 | `--log <FILE>` | Save all session output to `FILE` (or a dated file inside a folder). |
 | `-L/-R/-D <SPEC>` | Port forwards, same syntax as `connect` (SSH only, repeatable). |
-
-```bash
-maelstromssh-tui user@example.com
-maelstromssh-tui --profile mybox
-maelstromssh-tui --serial /dev/ttyUSB0 -b 115200 --log ~/logs
-maelstromssh-tui --telnet 192.168.1.1
-maelstromssh-tui -L 8080:localhost:80 -D 1080 user@example.com
-```
-
-Controls: type normally; `Ctrl+]` quits; `F12` sends a break on serial and
-Telnet connections; mouse wheel / `Shift+PgUp`/`PgDn` scrolls back; window
-resize resizes the remote PTY (or Telnet NAWS).
-
-`F11` opens the **snippet picker** on every connection type: `↑/↓` or `j/k`
-move, `Enter` sends the snippet (with Enter if it is marked to run), `Esc`/`F11`
-closes it. Snippets are shared with the desktop window and web UI
-(`~/.config/maelstromssh/snippets.toml`); add and edit them there.
-
-On SSH connections `F12` opens the **SSH tools** panel instead (`Tab` switches
-tabs, `Esc`/`F12` closes it):
-
-| Tab | Keys |
-|---|---|
-| Files (SFTP) | `↑/↓` or `j/k` move · `Enter` open · `Backspace` up · `d` download · `u` upload · `m` new folder · `r` rename · `x`/`Del` delete · `g` go to path · `R` refresh |
-| Forwards | `l` add local (`-L`) · `r` add remote (`-R`) · `d` add SOCKS5 (`-D`) · `x`/`Del` stop the selected forward |
-
-While a file transfer is in progress, the panel displays live transfer progress (bytes transferred, total, percentage, and speed). Press `c` or `Esc` to cancel the active transfer without closing the panel. When entering local or remote filenames in download/upload prompts, press `Tab` to toggle resume mode.
-
----
-
-## 5. GUI — `maelstromssh-gui`
-
-Graphical window (`egui`/`eframe`). Same flags as the TUI. Authentication
-(password/passphrase/2FA prompts and host-key confirmation) happens **inside the
-window**, so it can be launched from a desktop menu without a terminal.
-
-```
-maelstromssh-gui [TARGET] [OPTIONS]
-```
 
 ```bash
 maelstromssh-gui                      # opens the connect form
@@ -445,9 +408,10 @@ Arrows / Home / End / F-keys / `Alt`+key are forwarded; mouse reporting
 
 ---
 
-## 6. Web UI — `maelstromssh-web`
+## 5. Web UI — `maelstromssh-web`
 
-A small local web server; the browser is the screen.
+A small local web server; the browser is the screen (replaces the former
+`maelstromssh-tui` terminal UI).
 
 ```
 maelstromssh-web [--port PORT] [--no-browser]
@@ -502,7 +466,7 @@ Downloads use one-time links that expire after a minute.
 
 ---
 
-## 7. Profiles (file format)
+## 6. Profiles (file format)
 
 Profiles are TOML files at `~/.config/maelstromssh/profiles/<name>.toml`.
 
@@ -549,7 +513,7 @@ port = 23
 
 ---
 
-## 8. Core library (`maelstromssh-core`) — functions
+## 7. Core library (`maelstromssh-core`) — functions
 
 The engine every front-end uses. No UI/rendering code lives here.
 
@@ -685,7 +649,7 @@ forwarding tasks.
 
 ---
 
-## 9. Data flow (how the front-ends use the core)
+## 8. Data flow (how the front-ends use the core)
 
 1. Resolve connection settings (CLI args or a `Profile`).
 2. `Session::connect(...)`, which asks the front-end's `Prompter` for secrets,
@@ -695,7 +659,7 @@ forwarding tasks.
    `take_responses()` → write back via `channel.data(...)`; send local input
    via `channel.data(...)`; forward resizes via `channel.window_change(...)`.
 5. Render by walking `Terminal::viewport_line(i)` and mapping `Cell`/`Attrs` to
-   each front-end's styling model (ratatui `Style`, egui `Color32`, …).
+   each front-end's styling model (egui `Color32`, …).
 
-The TUI/GUI run the SSH I/O on a background tokio task and keep the `Terminal`
+The GUI runs the SSH I/O on a background tokio task and keeps the `Terminal`
 on the UI thread; the CLI drives it directly in an async loop.

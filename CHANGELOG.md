@@ -8,13 +8,17 @@
   profiles.
 - Desktop window: *Snippets* window to paste or run saved commands in the
   active tab, and to add, edit and delete them.
-- Terminal UI: `F11` snippet picker that sends a saved command.
 
 ### Changed
 
 - Updated dependencies to their latest compatible versions.
 - Updated the SFTP library to version 4.
 - Updated the desktop GUI toolkit (egui/eframe) to 0.38.
+
+### Removed
+
+- The full-screen terminal UI (`maelstromssh-tui`); use the browser UI
+  (`maelstromssh-web`) instead.
 
 ### Security
 

@@ -1,6 +1,6 @@
 //! maelstromssh-web: SSH in the browser. Serves a terminal, a file browser and
 //! port-forward management on 127.0.0.1, driven by the same core engine as
-//! the CLI, TUI and GUI.
+//! the CLI and GUI.
 //!
 //! Only this machine can connect, and every request needs the random token
 //! from the printed link (see `auth`).

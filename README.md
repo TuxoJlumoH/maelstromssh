@@ -5,8 +5,8 @@
 <h1 align="center">MaelstromSSH</h1>
 
 <p align="center">
-  An SSH/SFTP, serial, Telnet and raw TCP client for Linux, written in Rust — use it from the command line, a full-screen
-  terminal UI, a desktop window or your web browser, all driven by one shared engine.
+  An SSH/SFTP, serial, Telnet and raw TCP client for Linux, written in Rust — use it from the command line,
+  a desktop window or your web browser, all driven by one shared engine.
 </p>
 
 <p align="center">
@@ -22,13 +22,13 @@
 ## Features
 
 - **SSH** — works like OpenSSH out of the box: `ssh-agent`, `~/.ssh` keys, password and keyboard-interactive (2FA), `~/.ssh/config` host aliases, jump hosts (`-J` / `ProxyJump`), and trust-on-first-use host-key verification.
-- **SFTP** — transfer queue with progress and resume, scriptable `get`/`put`/`ls`/`rm`/`mkdir`/`rename`, an interactive shell, and a file browser in the terminal UI, the desktop window and the web UI (with drag and drop).
-- **Port forwarding** — local, remote, and dynamic (SOCKS5 proxy); the terminal UI, desktop window and web UI add and stop forwards while connected.
+- **SFTP** — transfer queue with progress and resume, scriptable `get`/`put`/`ls`/`rm`/`mkdir`/`rename`, an interactive shell, and a file browser in the desktop window and the web UI (with drag and drop).
+- **Port forwarding** — local, remote, and dynamic (SOCKS5 proxy); the desktop window and web UI add and stop forwards while connected.
 - **Serial / COM ports** — open `/dev/ttyUSB0`, `/dev/ttyACM0`, `/dev/ttyS0` etc. with any baud rate, data bits, parity, stop bits and flow control, and send a break; in every front-end.
 - **Telnet and raw TCP** — for old switches, routers and serial-over-IP adapters: Telnet option negotiation (window size, terminal type, break), or bytes passed through unchanged.
 - **Session logging** — save everything a session prints to a file (`--log`, or *Save output* in the desktop window and web UI).
 - **Keys and known hosts** — generate Ed25519 and RSA keys, list your `~/.ssh` keys, and inspect or remove trusted server fingerprints (CLI, desktop window and web UI).
-- **Snippets** — saved commands you can paste or run with one click in the desktop window and the web UI, or pick with `F11` in the terminal UI.
+- **Snippets** — saved commands you can paste or run with one click in the desktop window and the web UI.
 - **Full terminal emulator** — 256-color + truecolor, scrollback, reflow-on-resize, scroll regions, alternate screen, mouse reporting, bracketed paste.
 - **Profiles** — saved connection settings, including port forwards; create and delete them from the CLI, the desktop window or the web UI.
 
@@ -45,9 +45,10 @@ All screenshots are of the web UI, taken against a test server with made-up host
 | Binary | What it is |
 |---|---|
 | `maelstromssh` | Command line — connect, `serial`, `telnet`, `raw`, `sftp`, `profile`, `keygen`, `known-hosts` |
-| `maelstromssh-tui` | Full-screen terminal UI (`ratatui`) |
 | `maelstromssh-gui` | Desktop window (`egui`/`eframe`), several sessions in tabs |
 | `maelstromssh-web` | Browser UI served on 127.0.0.1 (`axum` + `xterm.js`) |
+
+The browser UI (`maelstromssh-web`) replaces the former full-screen terminal UI (`maelstromssh-tui`).
 
 `make install` and the Arch package also add `mssh` as a short alias for `maelstromssh`
 (not in the `.deb`, where Debian's MultiSSH already owns `mssh`).
@@ -99,22 +100,19 @@ maelstromssh telnet 192.168.1.1 --log ~/logs         # save the output to ~/logs
 Serial devices usually belong to the `uucp` group on Arch (`dialout` on
 Debian/Fedora); add yourself with `sudo usermod -aG uucp $USER` and log in again.
 
-### Terminal UI and desktop window
+### Desktop window
 
 ```bash
-maelstromssh-tui user@host
-maelstromssh-tui --serial /dev/ttyUSB0 -b 115200 --log ~/logs
 maelstromssh-gui                     # opens a connect form (SSH, Serial, Telnet, Raw TCP)
 maelstromssh-gui user@host --log ~/logs
-maelstromssh-tui -L 8080:localhost:80 user@host   # forwards work in both, like the CLI
+maelstromssh-gui --serial /dev/ttyUSB0 -b 115200 --log ~/logs
+maelstromssh-gui -L 8080:localhost:80 user@host   # forwards work like in the CLI
 ```
 
 The desktop window asks for passwords, passphrases and host-key confirmation
-inside the window, so it also works when started from the app menu.
-
-On SSH connections, `F12` in the terminal UI opens a panel with an SFTP file
-browser and the port forwards (`Tab` switches between them). The desktop
-window has *Files (SFTP)* and *Forwards* buttons in its status bar.
+inside the window, so it also works when started from the app menu. On SSH
+connections, the desktop window has *Files (SFTP)* and *Forwards* buttons in
+its status bar.
 
 ### Web UI
 
@@ -156,7 +154,6 @@ the Linux machine, using its keys and profiles, and forwards open ports there.
 ```
 core/    maelstromssh-core — protocol engine (SSH, SFTP, tunnel, keys, terminal)
 cli/     maelstromssh      — command line
-tui/     maelstromssh-tui  — ratatui terminal UI
 gui/     maelstromssh-gui  — egui/eframe desktop window
 web/     maelstromssh-web  — browser UI (axum server + plain JS, xterm.js vendored)
 assets/                 — app icon (SVG/PNG)

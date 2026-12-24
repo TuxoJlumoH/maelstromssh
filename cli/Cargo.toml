@@ -24,11 +24,11 @@ maintainer = "TuxoJlumoH <smokie.bg@gmail.com>"
 copyright = "2026, TuxoJlumoH"
 license-file = ["../LICENSE-MIT", "0"]
 extended-description = """\
-An SSH and SFTP client with four front-ends: a command-line client \
-(maelstromssh), a full-screen terminal UI (maelstromssh-tui), a graphical \
-terminal (maelstromssh-gui) and a browser UI served on 127.0.0.1 \
-(maelstromssh-web). Supports ssh-agent, key files, keyboard-interactive \
-2FA, ~/.ssh/config host aliases, and local/remote/SOCKS port forwarding."""
+An SSH and SFTP client with three front-ends: a command-line client \
+(maelstromssh), a graphical terminal (maelstromssh-gui) and a browser UI \
+served on 127.0.0.1 (maelstromssh-web). Supports ssh-agent, key files, \
+keyboard-interactive 2FA, ~/.ssh/config host aliases, and \
+local/remote/SOCKS port forwarding."""
 section = "net"
 priority = "optional"
 depends = "$auto"
@@ -36,7 +36,6 @@ depends = "$auto"
 recommends = "libegl1, libwayland-client0, libwayland-egl1, libxkbcommon0, libxkbcommon-x11-0, libx11-xcb1, libxcursor1, libxi6"
 assets = [
     ["target/release/maelstromssh", "usr/bin/", "755"],
-    ["target/release/maelstromssh-tui", "usr/bin/", "755"],
     ["target/release/maelstromssh-gui", "usr/bin/", "755"],
     ["target/release/maelstromssh-web", "usr/bin/", "755"],
     ["../packaging/maelstromssh.desktop", "usr/share/applications/", "644"],

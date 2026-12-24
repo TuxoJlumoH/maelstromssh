@@ -1,5 +1,5 @@
 pkgbase = maelstromssh
-	pkgdesc = SSH/SFTP client with CLI, terminal UI, graphical and browser front-ends
+	pkgdesc = SSH/SFTP client with CLI, graphical and browser front-ends
 	pkgver = 0.6.0
 	pkgrel = 1
 	url = https://github.com/TuxoJlumoH/maelstromssh

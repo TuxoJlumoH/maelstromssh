@@ -13,7 +13,7 @@ PREFIX  ?= /usr/local
 DESTDIR ?=
 CARGO   ?= cargo
 
-BINS    := maelstromssh maelstromssh-tui maelstromssh-gui maelstromssh-web
+BINS    := maelstromssh maelstromssh-gui maelstromssh-web
 SIZES   := 16 24 32 48 64 128 256 512
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
 ARCH    := $(shell uname -m)
