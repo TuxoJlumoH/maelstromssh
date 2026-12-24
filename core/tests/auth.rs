@@ -542,8 +542,32 @@ async fn auto_uses_rsa_key_without_prompting() {
     assert!(p.asked().is_empty());
 }
 
+fn run_without_ssh_agent(test_name: &str) -> bool {
+    const SENTINEL: &str = "MAELSTROMSSH_TEST_NO_AGENT";
+    if std::env::var_os(SENTINEL).is_some() || std::env::var_os("SSH_AUTH_SOCK").is_none() {
+        return true;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .args(["--exact", test_name])
+        .env_remove("SSH_AUTH_SOCK")
+        .env(SENTINEL, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "isolated test {test_name} failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rsa_file_negotiates_sha512_sha256_absent_and_skips_sha1_only() {
+    if !run_without_ssh_agent("rsa_file_negotiates_sha512_sha256_absent_and_skips_sha1_only") {
+        return;
+    }
     let (path, public) = save_private_key_file(
         "rsa_algs",
         generate(KeyKind::Rsa { bits: 2048 }, "").unwrap(),
@@ -650,6 +674,11 @@ async fn rsa_file_negotiates_sha512_sha256_absent_and_skips_sha1_only() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn empty_passphrase_skips_rsa_and_ecdsa_keys_without_fabricated_signature() {
+    if !run_without_ssh_agent(
+        "empty_passphrase_skips_rsa_and_ecdsa_keys_without_fabricated_signature",
+    ) {
+        return;
+    }
     let ecdsa = PrivateKey::random(
         &mut russh::keys::ssh_key::rand_core::UnwrapErr(russh::keys::ssh_key::getrandom::SysRng),
         Algorithm::Ecdsa {

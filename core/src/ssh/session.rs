@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +11,7 @@ use crate::prompt::Prompter;
 use crate::target::JumpHost;
 
 use super::auth::{Authenticator, KeyFile};
-use super::client::{ClientHandler, HostKeyVerifier, ServerEvent};
+use super::client::{ClientHandler, HostKeyVerifier, RemotePorts, ServerEvent};
 
 /// A connected, authenticated SSH session. Wraps a `russh::client::Handle`
 /// so callers (CLI/GUI/web) never touch `russh` types directly.
@@ -24,16 +23,60 @@ pub struct Session {
     /// Server-initiated channel events (remote forwarding). Taken by the
     /// tunnel module when remote forwards are requested.
     events: Option<mpsc::UnboundedReceiver<ServerEvent>>,
-    /// Active remote-forwarded ports mapped to their local destinations,
-    /// shared with `ClientHandler` so unsolicited `forwarded-tcpip` opens are
+    /// Authorized remote-forwarded server ports, shared with `ClientHandler`
+    /// and [`ClientHandle`] so unsolicited `forwarded-tcpip` opens are
     /// rejected before acceptance.
-    remote_forwards: Arc<Mutex<HashMap<u16, (String, u16)>>>,
+    remote_ports: Arc<Mutex<RemotePorts>>,
 }
 
 /// A shareable channel-opening handle, handed to long-lived background tasks
 /// (port forwarding) so they can open channels without borrowing the session.
 #[derive(Clone)]
-pub struct ClientHandle(Arc<Handle<ClientHandler>>);
+pub struct ClientHandle {
+    handle: Arc<Handle<ClientHandler>>,
+    remote_ports: Arc<Mutex<RemotePorts>>,
+}
+
+/// Removes a pending remote-forward port registration if the awaiting future
+/// is dropped or returns an error before committing.
+struct PendingPortGuard {
+    ports: Arc<Mutex<RemotePorts>>,
+    port: Option<u16>,
+}
+
+impl PendingPortGuard {
+    fn new(ports: Arc<Mutex<RemotePorts>>, port: u16) -> Result<Self> {
+        if port != 0 {
+            ports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .begin_pending(port)?;
+        }
+        Ok(Self {
+            ports,
+            port: (port != 0).then_some(port),
+        })
+    }
+
+    fn commit(&mut self, active_port: u16) -> Result<()> {
+        let requested = self.port.take().unwrap_or(0);
+        self.ports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .finish_pending(requested, active_port)
+    }
+}
+
+impl Drop for PendingPortGuard {
+    fn drop(&mut self) {
+        if let Some(port) = self.port.take() {
+            self.ports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cancel_pending(port);
+        }
+    }
+}
 
 impl ClientHandle {
     /// Opens a direct-tcpip channel to `host:port` (local/SOCKS forwarding).
@@ -44,7 +87,7 @@ impl ClientHandle {
         origin_addr: &str,
         origin_port: u16,
     ) -> Result<Channel<Msg>> {
-        self.0
+        self.handle
             .channel_open_direct_tcpip(host, port as u32, origin_addr, origin_port as u32)
             .await
             .map_err(Error::Ssh)
@@ -53,18 +96,35 @@ impl ClientHandle {
     /// Asks the server to listen on `addr:port` for remote forwarding.
     /// Returns the actual bound port (meaningful when `port == 0`).
     pub async fn tcpip_forward(&self, addr: &str, port: u16) -> Result<u16> {
+        let mut pending = PendingPortGuard::new(self.remote_ports.clone(), port)?;
         let bound = self
-            .0
+            .handle
             .tcpip_forward(addr, port as u32)
             .await
             .map_err(Error::Ssh)?;
-        u16::try_from(bound)
-            .map_err(|_| Error::Other(format!("server returned invalid forwarded port {bound}")))
+        let bound_u16 = u16::try_from(bound)
+            .map_err(|_| Error::Other(format!("server returned invalid forwarded port {bound}")))?;
+        let active_port = if port == 0 {
+            if bound_u16 == 0 {
+                return Err(Error::Other(
+                    "server did not return a bound port for remote forward".into(),
+                ));
+            }
+            bound_u16
+        } else {
+            port
+        };
+        pending.commit(active_port)?;
+        Ok(bound_u16)
     }
 
     /// Cancels a previously requested remote forward.
     pub async fn cancel_tcpip_forward(&self, addr: &str, port: u16) -> Result<()> {
-        self.0
+        self.remote_ports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove_active(port);
+        self.handle
             .cancel_tcpip_forward(addr, port as u32)
             .await
             .map_err(Error::Ssh)
@@ -146,7 +206,7 @@ impl Session {
             jump_handles.push(handle);
         }
 
-        let (handle, rx, remote_forwards) = match jump_handles.last() {
+        let (handle, rx, remote_ports) = match jump_handles.last() {
             None => {
                 let socket = crate::net::connect(host, port, "sshd").await?;
                 Self::handshake_and_auth(
@@ -187,7 +247,7 @@ impl Session {
             handle,
             jump_handles,
             events: Some(rx),
-            remote_forwards,
+            remote_ports,
         })
     }
 
@@ -204,7 +264,7 @@ impl Session {
     ) -> Result<(
         Arc<Handle<ClientHandler>>,
         mpsc::UnboundedReceiver<ServerEvent>,
-        Arc<Mutex<HashMap<u16, (String, u16)>>>,
+        Arc<Mutex<RemotePorts>>,
     )>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -215,14 +275,14 @@ impl Session {
         let config = Arc::new(config);
         let (tx, rx) = mpsc::unbounded_channel();
         let rejection = Arc::new(std::sync::Mutex::new(None));
-        let remote_forwards = Arc::new(Mutex::new(HashMap::new()));
+        let remote_ports = Arc::new(Mutex::new(RemotePorts::default()));
         let handler = ClientHandler {
             host: host.to_string(),
             port,
             verifier,
             events: tx,
             rejection: rejection.clone(),
-            remote_forwards: remote_forwards.clone(),
+            remote_ports: remote_ports.clone(),
         };
 
         let mut handle = match client::connect_stream(config, stream, handler).await {
@@ -250,7 +310,7 @@ impl Session {
             });
         }
 
-        Ok((Arc::new(handle), rx, remote_forwards))
+        Ok((Arc::new(handle), rx, remote_ports))
     }
 
     /// Opens an interactive shell channel with a PTY, matching the given
@@ -318,19 +378,16 @@ impl Session {
     /// Clones the channel-opening handle, for long-lived background tasks
     /// (port forwarding) that outlive the borrow of the session.
     pub fn handle(&self) -> ClientHandle {
-        ClientHandle(self.handle.clone())
+        ClientHandle {
+            handle: self.handle.clone(),
+            remote_ports: self.remote_ports.clone(),
+        }
     }
 
     /// Takes the server-event stream (remote forwarding). Returns `None` if
     /// it has already been taken.
     pub fn take_events(&mut self) -> Option<mpsc::UnboundedReceiver<ServerEvent>> {
         self.events.take()
-    }
-
-    /// Returns the shared remote-forward registry checked by `ClientHandler`
-    /// before accepting `forwarded-tcpip` channels.
-    pub(crate) fn remote_forwards(&self) -> Arc<Mutex<HashMap<u16, (String, u16)>>> {
-        self.remote_forwards.clone()
     }
 }
 

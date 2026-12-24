@@ -88,8 +88,8 @@ enum Stop {
 impl Forwarder {
     /// Takes the session's server-event stream to dispatch remote forwards.
     pub fn new(session: &mut Session) -> Self {
-        let map = session.remote_forwards();
         let remote = session.take_events().map(|rx| {
+            let map = RemoteMap::default();
             tokio::spawn(remote_dispatcher(rx, map.clone()));
             map
         });
@@ -132,37 +132,18 @@ impl Forwarder {
                     Error::Other("remote forwarding is not available on this session".into())
                 })?;
                 let bind_host = remote_bind_host(&rule.bind_host).to_string();
-                let pre_registered = if rule.bind_port != 0 {
-                    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.insert(rule.bind_port, (dest_host.clone(), dest_port))
-                } else {
-                    None
-                };
-                let bound = match self.handle.tcpip_forward(&bind_host, rule.bind_port).await {
-                    Ok(bound) => bound,
-                    Err(e) => {
-                        if rule.bind_port != 0 {
-                            let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
-                            match pre_registered {
-                                Some(prev) => {
-                                    guard.insert(rule.bind_port, prev);
-                                }
-                                None => {
-                                    guard.remove(&rule.bind_port);
-                                }
-                            }
-                        }
-                        return Err(e);
-                    }
-                };
+                let bound = self
+                    .handle
+                    .tcpip_forward(&bind_host, rule.bind_port)
+                    .await?;
                 let port = if rule.bind_port == 0 {
-                    map.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(bound, (dest_host, dest_port));
                     bound
                 } else {
                     rule.bind_port
                 };
+                map.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(port, (dest_host, dest_port));
                 ActiveForward {
                     info: ForwardInfo::Remote { port, dest },
                     stop: Stop::Remote {
@@ -487,8 +468,18 @@ mod tests {
         assert_eq!(parse_socks_addr(&[]), None);
     }
 
-    struct TunnelTestServer {
+    #[derive(Default, Clone)]
+    struct TunnelServerControl {
         stream_payload: Option<Vec<u8>>,
+        reject_forward: Arc<std::sync::atomic::AtomicBool>,
+        open_before_confirm: Arc<std::sync::atomic::AtomicBool>,
+        confirm_count: Arc<std::sync::atomic::AtomicUsize>,
+        forward_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
+        stalled_notify: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    struct TunnelTestServer {
+        control: TunnelServerControl,
     }
 
     impl russh::server::Handler for TunnelTestServer {
@@ -510,12 +501,49 @@ mod tests {
             &mut self,
             _address: &str,
             port: &mut u32,
-            _session: &mut russh::server::Session,
+            session: &mut russh::server::Session,
         ) -> std::result::Result<bool, Self::Error> {
+            if let Some(gate) = &self.control.forward_gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+            if self
+                .control
+                .open_before_confirm
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let target_port = if *port == 0 { 4464 } else { *port };
+                session.channel_open_forwarded_tcpip(
+                    "127.0.0.1",
+                    target_port,
+                    "127.0.0.1",
+                    1000,
+                )?;
+            }
+            if self
+                .control
+                .reject_forward
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(false);
+            }
             if *port == 0 {
                 *port = 4464;
             }
             Ok(true)
+        }
+
+        async fn channel_open_confirmation(
+            &mut self,
+            _id: russh::ChannelId,
+            _max_packet_size: u32,
+            _maximum_window_size: u32,
+            _session: &mut russh::server::Session,
+        ) -> std::result::Result<(), Self::Error> {
+            self.control
+                .confirm_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
         }
 
         async fn cancel_tcpip_forward(
@@ -530,14 +558,14 @@ mod tests {
         async fn channel_open_direct_tcpip(
             &mut self,
             channel: Channel<russh::server::Msg>,
-            _host_to_connect: &str,
+            host_to_connect: &str,
             _port_to_connect: u32,
             _originator_address: &str,
             _originator_port: u32,
             reply: russh::server::ChannelOpenHandle,
             _session: &mut russh::server::Session,
         ) -> std::result::Result<(), Self::Error> {
-            let Some(payload) = self.stream_payload.clone() else {
+            let Some(payload) = self.control.stream_payload.clone() else {
                 reply
                     .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
                     .await;
@@ -545,10 +573,37 @@ mod tests {
             };
             reply.accept().await;
             let mut stream = channel.into_stream();
-            tokio::spawn(async move {
-                let _ = stream.write_all(&payload).await;
-                let _ = stream.shutdown().await;
-            });
+            if host_to_connect == "stalled" {
+                let stalled_notify = self.control.stalled_notify.clone();
+                tokio::spawn(async move {
+                    let mut offset = 0;
+                    while offset < payload.len() {
+                        let end = (offset + 64 * 1024).min(payload.len());
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(50),
+                            stream.write(&payload[offset..end]),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) | Ok(Err(_)) => return,
+                            Ok(Ok(n)) => offset += n,
+                            Err(_) => {
+                                if let Some(n) = &stalled_notify {
+                                    n.notify_one();
+                                }
+                                let _ = stream.write_all(&payload[offset..]).await;
+                                return;
+                            }
+                        }
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            } else {
+                tokio::spawn(async move {
+                    let _ = stream.write_all(&payload).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
             Ok(())
         }
     }
@@ -572,7 +627,7 @@ mod tests {
     }
 
     async fn spawn_tunnel_server(
-        stream_payload: Option<Vec<u8>>,
+        control: TunnelServerControl,
     ) -> (u16, tokio::sync::oneshot::Receiver<russh::server::Handle>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -583,7 +638,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let handler = TunnelTestServer { stream_payload };
+            let handler = TunnelTestServer { control };
             if let Ok(session) = russh::server::run_stream(config, socket, handler).await {
                 let _ = tx.send(session.handle());
                 let _ = session.await;
@@ -594,7 +649,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn remote_forwarding_rejects_unregistered_and_out_of_range_and_accepts_registered() {
-        let (port, handle_rx) = spawn_tunnel_server(None).await;
+        let (port, handle_rx) = spawn_tunnel_server(TunnelServerControl::default()).await;
         let mut session = Session::connect(
             "127.0.0.1",
             port,
@@ -676,11 +731,218 @@ mod tests {
         session.disconnect().await.unwrap();
     }
 
+    async fn spawn_tagged_echo(tag: &'static [u8]) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let _ = s.write_all(tag).await;
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_forwarding_rejects_pre_confirmation_cancellation_rejection_and_duplicates() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let reject_forward = Arc::new(AtomicBool::new(false));
+        let open_before_confirm = Arc::new(AtomicBool::new(false));
+        let confirm_count = Arc::new(AtomicUsize::new(0));
+        let (port, handle_rx) = spawn_tunnel_server(TunnelServerControl {
+            forward_gate: Some(gate.clone()),
+            reject_forward: reject_forward.clone(),
+            open_before_confirm: open_before_confirm.clone(),
+            confirm_count: confirm_count.clone(),
+            ..Default::default()
+        })
+        .await;
+        let mut session = Session::connect(
+            "127.0.0.1",
+            port,
+            "alice",
+            &crate::config::AuthMethod::Password,
+            Arc::new(TunnelPrompter),
+            Arc::new(crate::ssh::AcceptAll),
+        )
+        .await
+        .unwrap();
+        let server_handle = handle_rx.await.unwrap();
+        let forwarder = Forwarder::new(&mut session);
+
+        let (echo1_port, echo1_hits) = spawn_tagged_echo(b"1:").await;
+        let (echo2_port, echo2_hits) = spawn_tagged_echo(b"2:").await;
+
+        let rule1 = ForwardRule {
+            kind: ForwardKind::Remote,
+            bind_host: "127.0.0.1".into(),
+            bind_port: 4464,
+            dest_host: Some("127.0.0.1".into()),
+            dest_port: Some(echo1_port),
+        };
+        let rule_dup = ForwardRule {
+            kind: ForwardKind::Remote,
+            bind_host: "127.0.0.1".into(),
+            bind_port: 4464,
+            dest_host: Some("127.0.0.1".into()),
+            dest_port: Some(echo2_port),
+        };
+
+        // 1. Start forward on 4464 and pause before server confirmation.
+        let mut start_fut = Box::pin(forwarder.start(&rule1));
+        tokio::select! {
+            res = &mut start_fut => panic!("start finished before gate was released: {:?}", res.map(|_| ())),
+            () = gate.0.notified() => {}
+        }
+
+        // Concurrent duplicate registration while pending must be rejected immediately.
+        assert!(forwarder.start(&rule_dup).await.is_err());
+
+        // 2. Drop/cancel the pending start() future and release the server gate.
+        drop(start_fut);
+        gate.1.notify_one();
+
+        // Cancelled forward must NOT remain authorized.
+        assert!(
+            server_handle
+                .channel_open_forwarded_tcpip("127.0.0.1", 4464, "127.0.0.1", 1000)
+                .await
+                .is_err()
+        );
+
+        // 3. Server rejection leaves port unauthorized and does not wedge future attempts.
+        reject_forward.store(true, Ordering::SeqCst);
+        gate.1.notify_one();
+        assert!(forwarder.start(&rule1).await.is_err());
+        assert!(
+            server_handle
+                .channel_open_forwarded_tcpip("127.0.0.1", 4464, "127.0.0.1", 1000)
+                .await
+                .is_err()
+        );
+
+        // 4. Server sends CHANNEL_OPEN forwarded-tcpip BEFORE confirming tcpip-forward:
+        //    the pre-confirmation channel must be rejected while the forward itself
+        //    becomes active only after confirmation.
+        reject_forward.store(false, Ordering::SeqCst);
+        open_before_confirm.store(true, Ordering::SeqCst);
+        gate.1.notify_one();
+        let active = forwarder.start(&rule1).await.unwrap();
+        // Round-trip barrier to ensure server processed any client channel-open reply.
+        assert!(
+            server_handle
+                .channel_open_forwarded_tcpip("127.0.0.1", 9999, "127.0.0.1", 1000)
+                .await
+                .is_err()
+        );
+        assert_eq!(confirm_count.load(Ordering::SeqCst), 0);
+        assert_eq!(echo1_hits.load(Ordering::SeqCst), 0);
+
+        // 5. Duplicate registration on already-active port must fail without overwriting echo1.
+        assert!(forwarder.start(&rule_dup).await.is_err());
+        let ch = server_handle
+            .channel_open_forwarded_tcpip("127.0.0.1", 4464, "127.0.0.1", 1000)
+            .await
+            .unwrap();
+        let mut ch_stream = ch.into_stream();
+        ch_stream.write_all(b"hi").await.unwrap();
+        let mut reply = [0u8; 4];
+        ch_stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"1:hi");
+        assert_eq!(echo2_hits.load(Ordering::SeqCst), 0);
+
+        active.stop().await.unwrap();
+        session.disconnect().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_forwarding_public_api_works_without_forwarder() {
+        let (port, handle_rx) = spawn_tunnel_server(TunnelServerControl::default()).await;
+        let mut session = Session::connect(
+            "127.0.0.1",
+            port,
+            "alice",
+            &crate::config::AuthMethod::Password,
+            Arc::new(TunnelPrompter),
+            Arc::new(crate::ssh::AcceptAll),
+        )
+        .await
+        .unwrap();
+        let server_handle = handle_rx.await.unwrap();
+
+        let mut events = session.take_events().unwrap();
+        let handle = session.handle();
+
+        // Unregistered port is rejected before tcpip_forward.
+        assert!(
+            server_handle
+                .channel_open_forwarded_tcpip("127.0.0.1", 4464, "127.0.0.1", 1000)
+                .await
+                .is_err()
+        );
+
+        let bound = handle.tcpip_forward("127.0.0.1", 0).await.unwrap();
+        assert_eq!(bound, 4464);
+
+        let server_ch = server_handle
+            .channel_open_forwarded_tcpip("127.0.0.1", bound as u32, "127.0.0.1", 1000)
+            .await
+            .unwrap();
+        let ServerEvent::ForwardedTcpIp {
+            channel: client_ch,
+            forwarded_port,
+            ..
+        } = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("timed out waiting for ForwardedTcpIp")
+            .unwrap();
+        assert_eq!(forwarded_port, bound as u32);
+
+        let mut s_stream = server_ch.into_stream();
+        let mut c_stream = client_ch.into_stream();
+        s_stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        c_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        c_stream.write_all(b"pong").await.unwrap();
+        s_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+
+        handle
+            .cancel_tcpip_forward("127.0.0.1", bound)
+            .await
+            .unwrap();
+        assert!(
+            server_handle
+                .channel_open_forwarded_tcpip("127.0.0.1", bound as u32, "127.0.0.1", 1000)
+                .await
+                .is_err()
+        );
+
+        session.disconnect().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_transfers_exceeding_window_do_not_stall_active_reader() {
         // 3 MiB exceeds russh's default 2 MiB initial channel window.
         let payload = vec![0x5Au8; 3 * 1024 * 1024];
-        let (port, _rx) = spawn_tunnel_server(Some(payload.clone())).await;
+        let stalled_notify = Arc::new(tokio::sync::Notify::new());
+        let (port, _rx) = spawn_tunnel_server(TunnelServerControl {
+            stream_payload: Some(payload.clone()),
+            stalled_notify: Some(stalled_notify.clone()),
+            ..Default::default()
+        })
+        .await;
         let session = Session::connect(
             "127.0.0.1",
             port,
@@ -696,8 +958,16 @@ mod tests {
             .await
             .unwrap();
 
-        // Connection 1 stays open without reading (stalled reader).
-        let _stalled = TcpStream::connect(local_addr).await.unwrap();
+        // Hold an unread SSH channel directly and wait until the server confirms
+        // its send path is blocked by the exhausted 2 MiB SSH receive window.
+        let _stalled = session
+            .handle()
+            .open_direct_tcpip("stalled", 1234, "127.0.0.1", 0)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), stalled_notify.notified())
+            .await
+            .expect("first channel did not hit SSH receive-window backpressure");
 
         // Connection 2 reads the full 3 MiB payload concurrently without stalling.
         let mut active = TcpStream::connect(local_addr).await.unwrap();

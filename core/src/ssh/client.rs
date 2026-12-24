@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -132,6 +132,50 @@ pub enum ServerEvent {
     },
 }
 
+/// Ports authorized for server-initiated `forwarded-tcpip` channels.
+#[derive(Default)]
+pub(crate) struct RemotePorts {
+    active: HashSet<u16>,
+    pending: HashSet<u16>,
+}
+
+impl RemotePorts {
+    pub(crate) fn is_active(&self, port: u16) -> bool {
+        self.active.contains(&port)
+    }
+
+    pub(crate) fn begin_pending(&mut self, port: u16) -> Result<()> {
+        if self.active.contains(&port) || self.pending.contains(&port) {
+            return Err(Error::Other(format!(
+                "remote forward on port {port} is already registered"
+            )));
+        }
+        self.pending.insert(port);
+        Ok(())
+    }
+
+    pub(crate) fn finish_pending(&mut self, requested_port: u16, active_port: u16) -> Result<()> {
+        if requested_port != 0 {
+            self.pending.remove(&requested_port);
+        }
+        if self.active.contains(&active_port) || self.pending.contains(&active_port) {
+            return Err(Error::Other(format!(
+                "remote forward on port {active_port} is already registered"
+            )));
+        }
+        self.active.insert(active_port);
+        Ok(())
+    }
+
+    pub(crate) fn cancel_pending(&mut self, port: u16) {
+        self.pending.remove(&port);
+    }
+
+    pub(crate) fn remove_active(&mut self, port: u16) {
+        self.active.remove(&port);
+    }
+}
+
 pub struct ClientHandler {
     pub(crate) host: String,
     pub(crate) port: u16,
@@ -140,8 +184,9 @@ pub struct ClientHandler {
     /// Why the host key was rejected, so `connect` can report it instead of
     /// russh's generic error.
     pub(crate) rejection: Arc<std::sync::Mutex<Option<Error>>>,
-    /// Registered remote forwards (`server_port -> (dest_host, dest_port)`).
-    pub(crate) remote_forwards: Arc<Mutex<HashMap<u16, (String, u16)>>>,
+    /// Authorized remote-forward server ports, updated only after server
+    /// confirmation.
+    pub(crate) remote_ports: Arc<Mutex<RemotePorts>>,
 }
 
 impl russh::client::Handler for ClientHandler {
@@ -183,12 +228,12 @@ impl russh::client::Handler for ClientHandler {
                 .await;
             return Ok(());
         };
-        let registered = self
-            .remote_forwards
+        let authorized = self
+            .remote_ports
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains_key(&port);
-        if !registered || self.events.is_closed() {
+            .is_active(port);
+        if !authorized || self.events.is_closed() {
             reply
                 .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
@@ -436,16 +481,90 @@ mod tests {
             _session: &mut russh::server::Session,
         ) -> std::result::Result<(), Self::Error> {
             reply.accept().await;
-            let mut stream = channel.into_stream();
+            let (mut rd, mut wr) = tokio::io::split(channel.into_stream());
             tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+                let _ = tokio::io::copy(&mut rd, &mut wr).await;
             });
+            Ok(())
+        }
+    }
+
+    struct RekeyTestHandler {
+        inner: ClientHandler,
+        kex_count: Arc<std::sync::atomic::AtomicUsize>,
+        kex_notify: Arc<tokio::sync::Notify>,
+        unknown_key_disconnect: Arc<AtomicBool>,
+        disc_notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl russh::client::Handler for RekeyTestHandler {
+        type Error = russh::Error;
+
+        fn check_server_key(
+            &mut self,
+            server_public_key: &PublicKeyOrCertificate,
+        ) -> impl Future<Output = std::result::Result<bool, Self::Error>> + Send {
+            self.inner.check_server_key(server_public_key)
+        }
+
+        fn check_server_key_rekey(
+            &mut self,
+            server_key: russh::client::RekeyServerKey<'_>,
+        ) -> impl Future<Output = std::result::Result<bool, Self::Error>> + Send {
+            self.inner.check_server_key_rekey(server_key)
+        }
+
+        fn server_channel_open_forwarded_tcpip(
+            &mut self,
+            channel: Channel<Msg>,
+            connected_address: &str,
+            connected_port: u32,
+            originator_address: &str,
+            originator_port: u32,
+            reply: russh::client::ChannelOpenHandle,
+            session: &mut russh::client::Session,
+        ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send {
+            self.inner.server_channel_open_forwarded_tcpip(
+                channel,
+                connected_address,
+                connected_port,
+                originator_address,
+                originator_port,
+                reply,
+                session,
+            )
+        }
+
+        async fn kex_done(
+            &mut self,
+            _shared_secret: Option<&[u8]>,
+            _names: &russh::Names,
+            _session: &mut russh::client::Session,
+        ) -> std::result::Result<(), Self::Error> {
+            self.kex_count.fetch_add(1, Ordering::SeqCst);
+            self.kex_notify.notify_waiters();
+            Ok(())
+        }
+
+        async fn disconnected(
+            &mut self,
+            reason: russh::client::DisconnectReason<Self::Error>,
+        ) -> std::result::Result<(), Self::Error> {
+            if matches!(
+                reason,
+                russh::client::DisconnectReason::Error(russh::Error::UnknownKey)
+            ) {
+                self.unknown_key_disconnect.store(true, Ordering::SeqCst);
+            }
+            self.disc_notify.notify_waiters();
             Ok(())
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn client_handler_allows_normal_rekey_with_unchanged_host_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut srv_cfg = russh::server::Config::default();
@@ -462,27 +581,304 @@ mod tests {
         let mut cli_cfg = russh::client::Config::default();
         cli_cfg.limits.rekey_write_limit = 2048;
         let (tx, _rx) = mpsc::unbounded_channel();
-        let handler = ClientHandler {
-            host: "127.0.0.1".into(),
-            port,
-            verifier: Arc::new(AcceptAll),
-            events: tx,
-            rejection: Arc::new(Mutex::new(None)),
-            remote_forwards: Arc::new(Mutex::new(HashMap::new())),
+        let kex_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let kex_notify = Arc::new(tokio::sync::Notify::new());
+        let handler = RekeyTestHandler {
+            inner: ClientHandler {
+                host: "127.0.0.1".into(),
+                port,
+                verifier: Arc::new(AcceptAll),
+                events: tx,
+                rejection: Arc::new(Mutex::new(None)),
+                remote_ports: Arc::new(Mutex::new(RemotePorts::default())),
+            },
+            kex_count: kex_count.clone(),
+            kex_notify: kex_notify.clone(),
+            unknown_key_disconnect: Arc::new(AtomicBool::new(false)),
+            disc_notify: Arc::new(tokio::sync::Notify::new()),
         };
         let mut handle = russh::client::connect(Arc::new(cli_cfg), ("127.0.0.1", port), handler)
             .await
             .unwrap();
+        assert_eq!(kex_count.load(Ordering::SeqCst), 1);
         assert!(matches!(
             handle.authenticate_none("alice").await.unwrap(),
             russh::client::AuthResult::Success
         ));
+
         let ch = handle.channel_open_session().await.unwrap();
+        let mut stream = ch.into_stream();
         let payload = vec![0xABu8; 8192];
-        ch.data(&payload[..]).await.unwrap();
-        ch.eof().await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+        let mut echoed = vec![0u8; payload.len()];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+
+        // Wait until the second key exchange actually completes.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while kex_count.load(Ordering::SeqCst) < 2 {
+                kex_notify.notified().await;
+            }
+        })
+        .await
+        .expect("rekey did not complete");
+
+        // Verify post-rekey communication works on the session.
+        stream.write_all(b"post-rekey").await.unwrap();
+        let mut post_buf = [0u8; 10];
+        stream.read_exact(&mut post_buf).await.unwrap();
+        assert_eq!(&post_buf, b"post-rekey");
+
         let _ = handle
             .disconnect(russh::Disconnect::ByApplication, "", "en")
             .await;
+    }
+
+    async fn read_clear_packet(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await.unwrap();
+        let packet_len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; packet_len];
+        stream.read_exact(&mut body).await.unwrap();
+        let pad_len = body[0] as usize;
+        body[1..packet_len - pad_len].to_vec()
+    }
+
+    async fn write_clear_packet(stream: &mut tokio::net::TcpStream, payload: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+
+        let block_size = 8;
+        let mut pad_len = block_size - ((5 + payload.len()) % block_size);
+        if pad_len < 4 {
+            pad_len += block_size;
+        }
+        let packet_len = 1 + payload.len() + pad_len;
+        let mut out = Vec::with_capacity(4 + packet_len);
+        out.extend_from_slice(&(packet_len as u32).to_be_bytes());
+        out.push(pad_len as u8);
+        out.extend_from_slice(payload);
+        out.resize(4 + packet_len, 0);
+        stream.write_all(&out).await.unwrap();
+    }
+
+    fn build_test_kexinit() -> Vec<u8> {
+        use russh::keys::ssh_encoding::Encode;
+
+        let mut buf = vec![20u8]; // SSH_MSG_KEXINIT
+        buf.extend_from_slice(&[0x11u8; 16]);
+        "diffie-hellman-group14-sha256".encode(&mut buf).unwrap();
+        "ssh-ed25519".encode(&mut buf).unwrap();
+        for _ in 0..6 {
+            "none".encode(&mut buf).unwrap();
+        }
+        "".encode(&mut buf).unwrap();
+        "".encode(&mut buf).unwrap();
+        buf.push(0); // first_kex_packet_follows = false
+        0u32.encode(&mut buf).unwrap();
+        buf
+    }
+
+    async fn run_server_dh_exchange(
+        stream: &mut tokio::net::TcpStream,
+        client_id: &[u8],
+        server_id: &[u8],
+        client_kexinit: &[u8],
+        server_kexinit: &[u8],
+        host_key: &PrivateKey,
+    ) {
+        use russh::keys::signature::Signer as _;
+        use russh::keys::ssh_encoding::{Decode, Encode};
+        use russh::keys::ssh_key::sha2::{Digest, Sha256};
+
+        let kex_init = read_clear_packet(stream).await;
+        assert_eq!(kex_init.first(), Some(&30)); // SSH_MSG_KEX_ECDH_INIT
+        let mut dec = russh::keys::ssh_encoding::Decoder::new(&kex_init[1..]).unwrap();
+        let client_e = Vec::<u8>::decode(&mut dec).unwrap();
+
+        // Pick y = 1 so f = g^1 mod p = 2 and shared secret K = e^1 mod p = e.
+        let server_f = vec![2u8];
+        let pub_bytes = host_key.public_key().to_bytes().unwrap();
+
+        let mut hash_input = Vec::new();
+        client_id.encode(&mut hash_input).unwrap();
+        server_id.encode(&mut hash_input).unwrap();
+        client_kexinit.encode(&mut hash_input).unwrap();
+        server_kexinit.encode(&mut hash_input).unwrap();
+        pub_bytes.encode(&mut hash_input).unwrap();
+        client_e.encode(&mut hash_input).unwrap();
+        server_f.encode(&mut hash_input).unwrap();
+        client_e.encode(&mut hash_input).unwrap();
+        let exchange_hash = Sha256::digest(&hash_input);
+
+        let sig = host_key.key_data().try_sign(&exchange_hash).unwrap();
+        let sig_bytes = sig.encode_vec().unwrap();
+
+        let mut reply = vec![31u8]; // SSH_MSG_KEX_ECDH_REPLY
+        pub_bytes.encode(&mut reply).unwrap();
+        server_f.encode(&mut reply).unwrap();
+        sig_bytes.encode(&mut reply).unwrap();
+        write_clear_packet(stream, &reply).await;
+        write_clear_packet(stream, &[21u8]).await; // SSH_MSG_NEWKEYS
+    }
+
+    struct KnownHostsTestVerifier {
+        path: PathBuf,
+        prompter: Arc<dyn Prompter>,
+    }
+
+    impl HostKeyVerifier for KnownHostsTestVerifier {
+        fn verify(&self, host: &str, port: u16, key: &PublicKeyOrCertificate) -> Result<bool> {
+            verify_known_hosts_at(&self.path, self.prompter.as_ref(), host, port, key)
+        }
+    }
+
+    struct CountingTofuPrompter {
+        calls: AtomicU64,
+    }
+
+    impl Prompter for CountingTofuPrompter {
+        fn secret(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn confirm_host_key(&self, _: &str, _: u16, _: &str) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn keyboard_interactive(&self, _: &str, _: &str, _: &[KiPrompt]) -> Option<Vec<String>> {
+            None
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn client_handler_rejects_changed_host_key_on_rekey_without_tofu_prompt() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (dir, kh) = temp_kh_path("rekey-changed");
+        let host_key_1 = generate(KeyKind::Ed25519, "").unwrap();
+        let host_key_2 = generate(KeyKind::Ed25519, "").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let server_id = b"SSH-2.0-MaelstromRekeyTest";
+            reader
+                .get_mut()
+                .write_all(b"SSH-2.0-MaelstromRekeyTest\r\n")
+                .await
+                .unwrap();
+
+            let mut client_line = String::new();
+            reader.read_line(&mut client_line).await.unwrap();
+            let client_id = client_line
+                .trim_end_matches(['\r', '\n'])
+                .as_bytes()
+                .to_vec();
+            let stream = reader.into_inner();
+
+            let mut stream = stream;
+            let client_kex1 = read_clear_packet(&mut stream).await;
+            let server_kex1 = build_test_kexinit();
+            write_clear_packet(&mut stream, &server_kex1).await;
+            run_server_dh_exchange(
+                &mut stream,
+                &client_id,
+                server_id,
+                &client_kex1,
+                &server_kex1,
+                &host_key_1,
+            )
+            .await;
+            let newkeys1 = read_clear_packet(&mut stream).await;
+            assert_eq!(newkeys1, vec![21u8]);
+
+            // Service request ("ssh-userauth") -> accept (6)
+            let svc_req = read_clear_packet(&mut stream).await;
+            assert_eq!(svc_req.first(), Some(&5));
+            let mut svc_acc = vec![6u8];
+            russh::keys::ssh_encoding::Encode::encode(&"ssh-userauth", &mut svc_acc).unwrap();
+            write_clear_packet(&mut stream, &svc_acc).await;
+
+            // Userauth request ("none") -> success (52)
+            let auth_req = read_clear_packet(&mut stream).await;
+            assert_eq!(auth_req.first(), Some(&50));
+            write_clear_packet(&mut stream, &[52u8]).await;
+
+            // Initiate rekey presenting a DIFFERENT host key (host_key_2).
+            let server_kex2 = build_test_kexinit();
+            write_clear_packet(&mut stream, &server_kex2).await;
+            let client_kex2 = read_clear_packet(&mut stream).await;
+            assert_eq!(client_kex2.first(), Some(&20));
+            run_server_dh_exchange(
+                &mut stream,
+                &client_id,
+                server_id,
+                &client_kex2,
+                &server_kex2,
+                &host_key_2,
+            )
+            .await;
+        });
+
+        let mut cli_cfg = russh::client::Config::default();
+        cli_cfg.preferred.kex = std::borrow::Cow::Borrowed(&[russh::kex::DH_G14_SHA256]);
+        cli_cfg.preferred.key = std::borrow::Cow::Borrowed(&[russh::keys::Algorithm::Ed25519]);
+        cli_cfg.preferred.cipher = std::borrow::Cow::Borrowed(&[russh::cipher::NONE]);
+        cli_cfg.preferred.mac = std::borrow::Cow::Borrowed(&[russh::mac::NONE]);
+
+        let prompter = Arc::new(CountingTofuPrompter {
+            calls: AtomicU64::new(0),
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let kex_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let kex_notify = Arc::new(tokio::sync::Notify::new());
+        let unknown_key_disconnect = Arc::new(AtomicBool::new(false));
+        let disc_notify = Arc::new(tokio::sync::Notify::new());
+        let handler = RekeyTestHandler {
+            inner: ClientHandler {
+                host: "127.0.0.1".into(),
+                port,
+                verifier: Arc::new(KnownHostsTestVerifier {
+                    path: kh,
+                    prompter: prompter.clone(),
+                }),
+                events: tx,
+                rejection: Arc::new(Mutex::new(None)),
+                remote_ports: Arc::new(Mutex::new(RemotePorts::default())),
+            },
+            kex_count: kex_count.clone(),
+            kex_notify,
+            unknown_key_disconnect: unknown_key_disconnect.clone(),
+            disc_notify: disc_notify.clone(),
+        };
+
+        let mut handle = russh::client::connect(Arc::new(cli_cfg), ("127.0.0.1", port), handler)
+            .await
+            .unwrap();
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(kex_count.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            handle.authenticate_none("alice").await.unwrap(),
+            russh::client::AuthResult::Success
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !unknown_key_disconnect.load(Ordering::SeqCst) {
+                disc_notify.notified().await;
+            }
+        })
+        .await
+        .expect("client did not disconnect with UnknownKey on changed rekey host key");
+
+        // Rekey must have been rejected before kex_done and without another TOFU prompt.
+        assert_eq!(kex_count.load(Ordering::SeqCst), 1);
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
+
+        server_task.await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -434,18 +434,19 @@ impl<'a> Authenticator<'a> {
             if offered.contains(public.key_data()) {
                 continue;
             }
-            offered.push(public.key_data().clone());
             tracing::debug!("trying agent identity: {}", identity.comment());
             let hash_alg = match self.rsa_hash(&public).await? {
                 SigningHash::Use(alg) => alg,
                 SigningHash::SkipSha1 => continue,
             };
+            let key_data = public.key_data().clone();
             match self
                 .handle
                 .authenticate_publickey_with(self.user, public, hash_alg, &mut agent)
                 .await
             {
                 Ok(result) => {
+                    offered.push(key_data);
                     if self.record(result) {
                         return Ok(true);
                     }
@@ -780,7 +781,7 @@ mod tests {
             verifier: Arc::new(AcceptAll),
             events: tx,
             rejection: Arc::new(Mutex::new(None)),
-            remote_forwards: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            remote_ports: Arc::new(Mutex::new(crate::ssh::client::RemotePorts::default())),
         };
         russh::client::connect(Arc::new(config), ("127.0.0.1", port), handler)
             .await
@@ -952,6 +953,84 @@ mod tests {
         .expect("timed out after agent refusal")
         .unwrap();
         assert!(outcome.is_ok());
+        assert_eq!(offered.lock().unwrap().len(), 1);
+        assert!(verified.lock().unwrap().is_empty());
+
+        agent_task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_refusal_does_not_suppress_corresponding_local_key() {
+        let key = generate(KeyKind::Ed25519, "shared").unwrap();
+        let pub_key = key.public_key().clone();
+        let (dir, sock, agent_task) = spawn_mock_agent(vec![(key.clone(), false)]).await;
+        let local_path = dir.join("id_ed25519");
+        crate::keys::save_openssh(&key, &local_path).unwrap();
+        let local_key = KeyFile::load(&local_path).unwrap();
+
+        let (port, offered, verified) =
+            spawn_server(None, None, &[MethodKind::PublicKey], Some(pub_key), false).await;
+        let prompter: Arc<dyn Prompter> = ScriptedPrompter::new(&[]);
+        let mut handle = connect_raw(port).await;
+        let mut auth = Authenticator::new(&mut handle, "alice", "127.0.0.1", &prompter);
+        auth.agent_socket = Some(sock);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            auth.run(
+                &AuthMethod::Auto {
+                    identities: Vec::new(),
+                },
+                vec![local_key],
+            ),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        assert!(outcome.is_ok(), "{outcome:?}");
+        // Offered once by agent (PK_OK -> AgentFailure), then offered again and signed by local key.
+        assert_eq!(offered.lock().unwrap().len(), 2);
+        assert_eq!(verified.lock().unwrap().len(), 1);
+
+        agent_task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_server_rejection_still_deduplicates_local_key() {
+        let rejected_key = generate(KeyKind::Ed25519, "rejected").unwrap();
+        let allowed_key = generate(KeyKind::Ed25519, "allowed").unwrap();
+        let (dir, sock, agent_task) = spawn_mock_agent(vec![(rejected_key.clone(), true)]).await;
+        let local_path = dir.join("id_ed25519");
+        crate::keys::save_openssh(&rejected_key, &local_path).unwrap();
+        let local_key = KeyFile::load(&local_path).unwrap();
+
+        let (port, offered, verified) = spawn_server(
+            None,
+            None,
+            &[MethodKind::PublicKey],
+            Some(allowed_key.public_key().clone()),
+            false,
+        )
+        .await;
+        let prompter: Arc<dyn Prompter> = ScriptedPrompter::new(&[]);
+        let mut handle = connect_raw(port).await;
+        let mut auth = Authenticator::new(&mut handle, "alice", "127.0.0.1", &prompter);
+        auth.agent_socket = Some(sock);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            auth.run(
+                &AuthMethod::Auto {
+                    identities: Vec::new(),
+                },
+                vec![local_key],
+            ),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
+        assert!(outcome.is_err());
+        // Offered once by agent, rejected by server, NOT offered a second time from local file.
         assert_eq!(offered.lock().unwrap().len(), 1);
         assert!(verified.lock().unwrap().is_empty());
 

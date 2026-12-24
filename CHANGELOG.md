@@ -53,6 +53,9 @@
   private key file permissions and known-hosts algorithm-change checks, and
   removing large fixed Diffie-Hellman groups (15–18) from the default
   key-exchange list.
+- Hardened remote port-forwarding confirmation, cancellation, and duplicate
+  handling, and ensured a declined ssh-agent key still falls back to a
+  matching local key file.
 
 ### Removed
 
