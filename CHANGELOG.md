@@ -13,6 +13,7 @@
 ### Changed
 
 - Updated dependencies to their latest compatible versions.
+- Updated the SFTP library to version 4.
 
 ### Security
 

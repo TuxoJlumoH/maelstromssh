@@ -447,7 +447,7 @@ pub async fn replace(sftp: &SftpSession, temp: &str, dest: &str) -> Result<()> {
 mod tests {
     use super::*;
     use russh_sftp::protocol::{
-        Attrs, Data, FileAttributes, Handle, OpenFlags, Status, StatusCode, Version,
+        Attrs, Data, FileAttributes, Handle, OpenFlags, SftpHandle, Status, StatusCode, Version,
     };
     use russh_sftp::server::Handler;
     use std::collections::HashMap;
@@ -485,7 +485,7 @@ mod tests {
 
     struct FakeSftpInner {
         files: HashMap<String, Vec<u8>>,
-        handles: HashMap<String, (String, OpenFlags)>,
+        handles: HashMap<SftpHandle, (String, OpenFlags)>,
         next_handle: u64,
     }
 
@@ -543,7 +543,7 @@ mod tests {
                 state.files.insert(filename.clone(), Vec::new());
             }
 
-            let handle = format!("h{}", state.next_handle);
+            let handle = SftpHandle::from(format!("h{}", state.next_handle));
             state.next_handle += 1;
             state.handles.insert(handle.clone(), (filename, pflags));
             Ok(Handle { id, handle })
@@ -552,7 +552,7 @@ mod tests {
         async fn close(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
         ) -> std::result::Result<Status, Self::Error> {
             let mut state = self.inner.lock().unwrap();
             state.handles.remove(&handle);
@@ -567,7 +567,7 @@ mod tests {
         async fn read(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
             offset: u64,
             len: u32,
         ) -> std::result::Result<Data, Self::Error> {
@@ -588,7 +588,7 @@ mod tests {
         async fn write(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
             offset: u64,
             data: Vec<u8>,
         ) -> std::result::Result<Status, Self::Error> {
@@ -625,7 +625,7 @@ mod tests {
         async fn fstat(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
         ) -> std::result::Result<Attrs, Self::Error> {
             let state = self.inner.lock().unwrap();
             let (path, _) = state.handles.get(&handle).ok_or(StatusCode::Failure)?;
