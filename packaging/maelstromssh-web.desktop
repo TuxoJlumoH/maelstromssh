@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MaelstromSSH Web
+GenericName=SSH Client (Browser)
+Comment=Connect to remote machines over SSH, serial or Telnet in your browser
+Exec=maelstromssh-web --app
+Icon=maelstromssh
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=ssh;sftp;terminal;remote;shell;browser;serial;telnet;

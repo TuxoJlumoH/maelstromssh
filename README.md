@@ -120,6 +120,7 @@ its status bar.
 maelstromssh-web                     # starts the server and opens your browser
 maelstromssh-web --no-browser        # only print the login link
 maelstromssh-web --port 9000         # another port (default 8022, or a free one)
+maelstromssh-web --app               # optional app mode (single instance, auto-exits)
 ```
 
 Each browser tab is one SSH connection with:
@@ -134,6 +135,12 @@ connection*), with a terminal and, for serial and Telnet, a *Send break* button.
 Saved profiles and your `~/.ssh/config` hosts are listed in the sidebar, and
 profiles can be created and edited there. Login prompts appear as dialogs.
 Ctrl-C in the terminal where it runs stops the server.
+
+Optional **app mode** (`--app`, also installed as the **MaelstromSSH Web**
+application menu entry) reuses an already running `--app` instance instead of
+starting a second server, and exits automatically once all of its browser
+tabs are closed. Without `--app`, `maelstromssh-web` runs as a normal
+browser-tab server until stopped.
 
 **Security:** the server only accepts connections from this machine, and only
 with the random login link it prints at startup (which stops working when the
@@ -157,7 +164,7 @@ cli/     maelstromssh      — command line
 gui/     maelstromssh-gui  — egui/eframe desktop window
 web/     maelstromssh-web  — browser UI (axum server + plain JS, xterm.js vendored)
 assets/                 — app icon (SVG/PNG)
-packaging/              — desktop entry, Arch PKGBUILD
+packaging/              — desktop entries, Arch PKGBUILD
 ```
 
 ## Documentation

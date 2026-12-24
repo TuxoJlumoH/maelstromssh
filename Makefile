@@ -38,6 +38,7 @@ install:
 	install -m755 $(addprefix $(RELEASE)/,$(BINS)) $(BINDIR)/
 	ln -sf maelstromssh $(BINDIR)/mssh
 	install -Dm644 packaging/maelstromssh.desktop $(SHARE)/applications/maelstromssh.desktop
+	install -Dm644 packaging/maelstromssh-web.desktop $(SHARE)/applications/maelstromssh-web.desktop
 	for s in $(SIZES); do \
 		install -Dm644 assets/icon-$$s.png $(SHARE)/icons/hicolor/$${s}x$${s}/apps/maelstromssh.png; \
 	done
@@ -49,6 +50,7 @@ install:
 uninstall:
 	rm -f $(addprefix $(BINDIR)/,$(BINS)) $(BINDIR)/mssh
 	rm -f $(SHARE)/applications/maelstromssh.desktop
+	rm -f $(SHARE)/applications/maelstromssh-web.desktop
 	for s in $(SIZES); do rm -f $(SHARE)/icons/hicolor/$${s}x$${s}/apps/maelstromssh.png; done
 	rm -f $(SHARE)/icons/hicolor/scalable/apps/maelstromssh.svg
 	rm -rf $(SHARE)/doc/maelstromssh $(SHARE)/licenses/maelstromssh

@@ -64,4 +64,5 @@ jobs:
       - uses: actions/checkout@v7
       - run: .github/scripts/install-desktop-utils.sh
       - run: desktop-file-validate packaging/maelstromssh.desktop
+      - run: desktop-file-validate packaging/maelstromssh-web.desktop
       - run: make -n install DESTDIR=/tmp/stage

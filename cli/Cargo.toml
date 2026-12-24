@@ -39,6 +39,7 @@ assets = [
     ["target/release/maelstromssh-gui", "usr/bin/", "755"],
     ["target/release/maelstromssh-web", "usr/bin/", "755"],
     ["../packaging/maelstromssh.desktop", "usr/share/applications/", "644"],
+    ["../packaging/maelstromssh-web.desktop", "usr/share/applications/", "644"],
     ["../assets/icon-16.png", "usr/share/icons/hicolor/16x16/apps/maelstromssh.png", "644"],
     ["../assets/icon-24.png", "usr/share/icons/hicolor/24x24/apps/maelstromssh.png", "644"],
     ["../assets/icon-32.png", "usr/share/icons/hicolor/32x32/apps/maelstromssh.png", "644"],

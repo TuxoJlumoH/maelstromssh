@@ -360,7 +360,23 @@ pub async fn ws(State(app): State<Arc<App>>, upgrade: WebSocketUpgrade) -> Respo
         .on_upgrade(move |socket| run(app, socket))
 }
 
+struct WsGuard(Arc<App>);
+
+impl WsGuard {
+    fn new(app: Arc<App>) -> Self {
+        app.ws_open();
+        Self(app)
+    }
+}
+
+impl Drop for WsGuard {
+    fn drop(&mut self) {
+        self.0.ws_close();
+    }
+}
+
 async fn run(app: Arc<App>, socket: WebSocket) {
+    let _ws_guard = WsGuard::new(app.clone());
     let (mut sink, mut stream) = socket.split();
     let (out, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let (term_tx, mut term_rx) = mpsc::channel::<Vec<u8>>(TERM_QUEUE);
@@ -386,9 +402,16 @@ async fn run(app: Arc<App>, socket: WebSocket) {
     let (input_tx, input_rx) = mpsc::unbounded_channel::<Input>();
     let mut input_rx = Some(input_rx);
     let mut session_task = None;
-    let cancel = CancellationToken::new();
+    let cancel = app.shutdown.child_token();
 
-    while let Some(msg) = stream.next().await {
+    loop {
+        let msg = tokio::select! {
+            _ = cancel.cancelled() => break,
+            msg = stream.next() => match msg {
+                Some(msg) => msg,
+                None => break,
+            },
+        };
         let msg = match msg {
             Ok(msg) => msg,
             Err(e) => {

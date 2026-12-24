@@ -8,6 +8,9 @@
   profiles.
 - Desktop window: *Snippets* window to paste or run saved commands in the
   active tab, and to add, edit and delete them.
+- Browser UI: optional app mode (`--app`) with a menu entry; reuses a running
+  instance and quits after its last tab is closed. Without `--app`,
+  behaviour is unchanged.
 
 ### Changed
 

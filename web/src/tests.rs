@@ -1,32 +1,25 @@
 //! Router tests: access control, security headers, assets and the profile
 //! API, run against the real router without a network socket.
 
-use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
+use clap::Parser;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use crate::api::Ticket;
-use crate::{App, router};
+use crate::{App, Args, router};
 
 const PORT: u16 = 18999;
 const HOST: &str = "127.0.0.1:18999";
 const ORIGIN: &str = "http://127.0.0.1:18999";
 
 fn app() -> Arc<App> {
-    Arc::new(App {
-        token: "a".repeat(64),
-        port: PORT,
-        conns: Mutex::new(HashMap::new()),
-        next_id: AtomicU64::new(1),
-        tickets: Mutex::new(HashMap::new()),
-    })
+    App::new(PORT, "a".repeat(64), false, None)
 }
 
 fn bearer() -> String {
@@ -550,4 +543,180 @@ async fn profiles_and_hosts() {
     let (status, hosts) = json_of(call(Method::GET, "/api/hosts", None).await.unwrap()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(hosts["errors"].as_array().unwrap().len(), 1, "{hosts}");
+}
+
+#[tokio::test]
+async fn default_config_disables_idle_and_reuse() {
+    let args = Args::try_parse_from(["maelstromssh-web"]).unwrap();
+    assert!(!args.app);
+    assert!(!args.no_browser);
+    assert!(args.port.is_none());
+
+    let app = App::new(PORT, "a".repeat(64), args.app, None);
+    assert!(!app.app_mode);
+    assert!(app.idle.is_none());
+    assert!(app.runtime_dir.is_none());
+    assert!(!app.should_idle_exit());
+
+    let b = bearer();
+    let r = router(app.clone())
+        .oneshot(request(
+            Method::GET,
+            "/api/ping",
+            &[("authorization", &b)],
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = serde_json::from_str(&text(r).await).unwrap();
+    assert_eq!(body["app_mode"], false);
+
+    let r = router(app)
+        .oneshot(request(
+            Method::POST,
+            "/api/app/redirect",
+            &[
+                ("authorization", &b),
+                ("origin", ORIGIN),
+                ("content-type", "application/json"),
+            ],
+            Body::from(r#"{"file":"maelstromssh-web-8022-1.html"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn ping_and_heartbeat_require_token_and_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::new(PORT, "a".repeat(64), true, Some(dir.path().to_path_buf()));
+    let wrong = format!("Bearer {}", "b".repeat(64));
+    let b = bearer();
+
+    for (method, uri) in [
+        (Method::GET, "/api/ping"),
+        (Method::POST, "/api/heartbeat"),
+        (Method::POST, "/api/app/redirect"),
+    ] {
+        for auth in [None, Some(wrong.as_str())] {
+            let mut headers = vec![("origin", ORIGIN)];
+            if let Some(a) = auth {
+                headers.push(("authorization", a));
+            }
+            let r = router(app.clone())
+                .oneshot(request(method.clone(), uri, &headers, Body::empty()))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+    }
+
+    for (uri, body) in [
+        ("/api/heartbeat", ""),
+        (
+            "/api/app/redirect",
+            r#"{"file":"maelstromssh-web-8022-1.html"}"#,
+        ),
+    ] {
+        for origin in [None, Some("http://evil.example")] {
+            let mut headers = vec![
+                ("authorization", b.as_str()),
+                ("content-type", "application/json"),
+            ];
+            if let Some(o) = origin {
+                headers.push(("origin", o));
+            }
+            let r = router(app.clone())
+                .oneshot(request(Method::POST, uri, &headers, Body::from(body)))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{uri} {origin:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn app_redirect_cleanup_rejects_path_traversal() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::new(PORT, "a".repeat(64), true, Some(dir.path().to_path_buf()));
+    let b = bearer();
+
+    for bad in [
+        "../foo.html",
+        "foo.html",
+        "maelstromssh-web-1/2.html",
+        "maelstromssh-web-..html",
+        "maelstromssh-web-1.txt",
+        r"maelstromssh-web-1\2.html",
+    ] {
+        let body = json!({ "file": bad }).to_string();
+        let r = router(app.clone())
+            .oneshot(request(
+                Method::POST,
+                "/api/app/redirect",
+                &[
+                    ("authorization", &b),
+                    ("origin", ORIGIN),
+                    ("content-type", "application/json"),
+                ],
+                Body::from(body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let r = router(app.clone())
+        .oneshot(request(
+            Method::POST,
+            "/api/app/redirect",
+            &[
+                ("authorization", &b),
+                ("origin", ORIGIN),
+                ("content-type", "application/json"),
+            ],
+            Body::from(r#"{"file":"maelstromssh-web-18999-42.html"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        app.redirect_files.lock().unwrap().as_slice(),
+        &[dir.path().join("maelstromssh-web-18999-42.html")]
+    );
+}
+
+#[tokio::test]
+async fn app_mode_ping_and_heartbeat_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::new(PORT, "a".repeat(64), true, Some(dir.path().to_path_buf()));
+    let b = bearer();
+
+    let r = router(app.clone())
+        .oneshot(request(
+            Method::GET,
+            "/api/ping",
+            &[("authorization", &b)],
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = serde_json::from_str(&text(r).await).unwrap();
+    assert_eq!(body["app"], "maelstromssh");
+    assert_eq!(body["pid"], std::process::id());
+    assert_eq!(body["app_mode"], true);
+
+    let r = router(app)
+        .oneshot(request(
+            Method::POST,
+            "/api/heartbeat",
+            &[("authorization", &b), ("origin", ORIGIN)],
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
 }

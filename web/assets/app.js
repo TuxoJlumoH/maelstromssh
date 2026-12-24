@@ -786,6 +786,23 @@ function select(tab) {
 // Sidebar: profiles and ssh_config aliases
 
 let profiles = [];
+let heartbeatTimer = null;
+
+function startAppHeartbeat() {
+  if (heartbeatTimer || !token()) return;
+  const beat = () => {
+    if (!token()) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+      return;
+    }
+    api("POST", "/api/heartbeat").catch(() => {});
+  };
+  heartbeatTimer = setInterval(beat, 15000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") beat();
+  });
+}
 
 async function loadHosts() {
   let data;
@@ -795,6 +812,7 @@ async function loadHosts() {
     showHostErrors([e.message]);
     return;
   }
+  if (data.app_mode) startAppHeartbeat();
   profiles = data.profiles;
   $("#profiles").replaceChildren(...profiles.map((p) => el("li", {},
     el("button", { class: "host", title: `Connect to ${p.name}`,

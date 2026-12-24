@@ -414,13 +414,23 @@ A small local web server; the browser is the screen (replaces the former
 `maelstromssh-tui` terminal UI).
 
 ```
-maelstromssh-web [--port PORT] [--no-browser]
+maelstromssh-web [--port PORT] [--no-browser] [--app]
 ```
 
 It listens on **127.0.0.1 only** (port 8022, or a free port if that is
 taken), prints a login link with a random token, and opens it in your
-browser. The page remembers the token in that browser; restarting the
-server makes old links invalid, and the page then asks for the new one.
+browser as normal browser tabs until you stop it with `Ctrl-C`. The page
+remembers the token in that browser; restarting the server makes old links
+invalid, and the page then asks for the new one.
+
+- **Optional app mode (`--app`)**: `maelstromssh-web --app` (also launched
+  from the **MaelstromSSH Web** desktop menu entry) is opt-in for desktop
+  use. If an `--app` instance is already running for your user, launching
+  `maelstromssh-web --app` again opens a new tab on that server instead of
+  starting another one (unless a different `--port` is explicitly given).
+  An `--app` server exits automatically 60 seconds after its last browser
+  tab is closed. Without `--app`, no instance file is created and the server
+  never auto-exits.
 
 - **Connect**: *New connection* (`user@host` or an ssh_config alias, optional
   port and key file), a saved profile, or a `~/.ssh/config` alias from the
