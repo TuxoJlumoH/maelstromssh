@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use maelstromssh_core::config::{
     ForwardKind, ForwardRule, Protocol, SerialSettings, forward_spec, parse_forward,
@@ -40,7 +41,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OnceCell, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::App;
+use crate::{App, SessionGuard, WsGuard};
 
 const TERM_TYPE: &str = "xterm-256color";
 
@@ -363,29 +364,52 @@ impl Prompter for WebPrompter {
 }
 
 pub async fn ws(State(app): State<Arc<App>>, upgrade: WebSocketUpgrade) -> Response {
+    let Some(ws_guard) = app.try_acquire_ws_guard() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "server is shutting down").into_response();
+    };
     upgrade
         .max_message_size(1 << 20)
         .protocols([crate::auth::WS_PROTOCOL])
-        .on_upgrade(move |socket| run(app, socket))
+        .on_upgrade(move |socket| run(app, socket, ws_guard))
 }
 
-struct WsGuard(Arc<App>);
+/// Lightweight per-document presence WebSocket used in `--app` mode.
+/// Keeps the idle counter > 0 while a browser document is open and sends a
+/// periodic ping so dead connections are noticed.
+pub async fn presence_ws(State(app): State<Arc<App>>, upgrade: WebSocketUpgrade) -> Response {
+    let Some(ws_guard) = app.try_acquire_ws_guard() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "server is shutting down").into_response();
+    };
+    upgrade
+        .max_message_size(64 * 1024)
+        .protocols([crate::auth::WS_PROTOCOL])
+        .on_upgrade(move |socket| run_presence(app, socket, ws_guard))
+}
 
-impl WsGuard {
-    fn new(app: Arc<App>) -> Self {
-        app.ws_open();
-        Self(app)
+async fn run_presence(app: Arc<App>, mut socket: WebSocket, _ws_guard: WsGuard) {
+    let cancel = app.shutdown.clone();
+    let mut ping_interval = tokio::time::interval(crate::idle::PRESENCE_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick so pings fire every 20 s.
+    ping_interval.tick().await;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = ping_interval.tick() => {
+                if socket.send(Message::Ping(axum::body::Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+            msg = socket.next() => match msg {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            }
+        }
     }
+    let _ = socket.close().await;
 }
 
-impl Drop for WsGuard {
-    fn drop(&mut self) {
-        self.0.ws_close();
-    }
-}
-
-async fn run(app: Arc<App>, socket: WebSocket) {
-    let _ws_guard = WsGuard::new(app.clone());
+async fn run(app: Arc<App>, socket: WebSocket, _ws_guard: WsGuard) {
     let (mut sink, mut stream) = socket.split();
     let (out, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let (term_tx, mut term_rx) = mpsc::channel::<Vec<u8>>(TERM_QUEUE);
@@ -506,6 +530,7 @@ async fn run(app: Arc<App>, socket: WebSocket) {
                     input,
                     cancel: cancel.clone(),
                 };
+                let session_guard = app.enter_session();
                 session_task = Some(tokio::spawn(run_session(
                     app.clone(),
                     args,
@@ -513,6 +538,7 @@ async fn run(app: Arc<App>, socket: WebSocket) {
                     prompter,
                     tab,
                     conn.clone(),
+                    session_guard,
                 )));
             }
             In::ConnectLaunch { launch, cols, rows } => {
@@ -530,6 +556,7 @@ async fn run(app: Arc<App>, socket: WebSocket) {
                     input,
                     cancel: cancel.clone(),
                 };
+                let session_guard = app.enter_session();
                 session_task = Some(tokio::spawn(run_session(
                     app.clone(),
                     Request::Launch(launch),
@@ -537,6 +564,7 @@ async fn run(app: Arc<App>, socket: WebSocket) {
                     prompter,
                     tab,
                     conn.clone(),
+                    session_guard,
                 )));
             }
             In::Answer { id, value } => {
@@ -690,6 +718,7 @@ async fn run_session(
     prompter: Arc<WebPrompter>,
     tab: Tab,
     slot: Arc<OnceLock<Arc<Conn>>>,
+    _session_guard: SessionGuard,
 ) {
     let Tab {
         term,
@@ -729,6 +758,8 @@ async fn run_session(
             let Some(spec) = app.take_launch(&id) else {
                 return closed("The launch link has expired or was already used.".into());
             };
+            let params = spec.public_params();
+            send(&out, json!({ "type": "launch_params", "connect": params }));
             spec.into_parts()
         }
     };
@@ -880,6 +911,8 @@ async fn run_session(
     typing.abort();
     // Dropping the reader unblocks russh if it waits to hand us output.
     drop(reader);
+    // Close the session log immediately before disconnecting SSH.
+    drop(term);
 
     lock(&app.conns).remove(&id);
     let cleanup = async {

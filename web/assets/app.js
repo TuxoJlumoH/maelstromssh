@@ -23,24 +23,40 @@ function el(tag, props = {}, ...children) {
 }
 
 // The access token arrives in the link's #fragment (never sent to any
-// server) and is kept in localStorage, which only this origin, i.e. this
-// port, can read. It goes with every request as a header; there is no
-// cookie, because browsers send cookies to every port on 127.0.0.1.
+// server) and is kept in localStorage (default mode, per origin/port) or
+// sessionStorage (--app mode, per tab, signalled via &app=1). It goes with
+// every request as a header; there is no cookie, because browsers send
+// cookies to every port on 127.0.0.1.
 const TOKEN_KEY = "maelstromssh-token";
+const APP_KEY = "maelstromssh-app";
 let pendingLaunch = null;
 {
-  const tokenMatch = location.hash.match(/token=([0-9a-f]+)/);
-  if (tokenMatch) localStorage.setItem(TOKEN_KEY, tokenMatch[1]);
-  const launchMatch = location.hash.match(/launch=([0-9a-f]+)/);
-  if (launchMatch) pendingLaunch = launchMatch[1];
-  if (tokenMatch || launchMatch) history.replaceState(null, "", "/");
+  const params = new URLSearchParams(location.hash.replace(/^#/, ""));
+  const tokenParam = params.get("token");
+  const appParam = params.get("app") === "1";
+  const launchParam = params.get("launch");
+  if (tokenParam && /^[0-9a-f]+$/.test(tokenParam)) {
+    if (appParam) {
+      sessionStorage.setItem(APP_KEY, "1");
+      sessionStorage.setItem(TOKEN_KEY, tokenParam);
+    } else {
+      sessionStorage.removeItem(APP_KEY);
+      localStorage.setItem(TOKEN_KEY, tokenParam);
+    }
+  } else if (appParam) {
+    sessionStorage.setItem(APP_KEY, "1");
+  }
+  if (launchParam && /^[0-9a-f]+$/.test(launchParam)) pendingLaunch = launchParam;
+  if (location.hash) history.replaceState(null, "", "/");
 }
-const token = () => localStorage.getItem(TOKEN_KEY) || "";
+const isAppMode = () => sessionStorage.getItem(APP_KEY) === "1";
+const tokenStorage = () => (isAppMode() ? sessionStorage : localStorage);
+const token = () => tokenStorage().getItem(TOKEN_KEY) || "";
 
 /// Shown when there is no valid token (e.g. the server was restarted).
 /// Only forgets `refused`, not a newer token another tab stored meanwhile.
 function needLink(refused) {
-  if (token() === refused) localStorage.removeItem(TOKEN_KEY);
+  if (token() === refused) tokenStorage().removeItem(TOKEN_KEY);
   $("#welcome").replaceChildren(
     el("img", { src: "/assets/icon.svg", alt: "", width: "72", height: "72" }),
     el("h1", { text: "MaelstromSSH" }),
@@ -399,6 +415,28 @@ class Tab {
         this.warnings.append(el("div", { text: `⚠ ${msg.message}` }));
         this.warnings.hidden = false;
         break;
+      case "launch_params": {
+        const c = msg.connect;
+        if (c.protocol === "serial") {
+          this.target = { serial: { device: c.target, ...c.serial }, log: c.log || undefined };
+          this.filesButton.hidden = true;
+          this.forwardsButton.hidden = true;
+        } else if (c.protocol === "telnet" || c.protocol === "raw") {
+          this.target = { tcp: { protocol: c.protocol, host: c.target, port: c.port }, log: c.log || undefined };
+          this.filesButton.hidden = true;
+          this.forwardsButton.hidden = true;
+        } else {
+          this.target = {
+            target: c.target,
+            port: c.port ?? undefined,
+            auth: c.auth ?? undefined,
+            jump: c.jump ?? undefined,
+            forwards: c.forwards?.length ? c.forwards : undefined,
+            log: c.log || undefined,
+          };
+        }
+        break;
+      }
       case "ready": {
         this.conn = msg.conn ?? null;
         const ssh = msg.conn != null;
@@ -832,22 +870,15 @@ function select(tab) {
 // Sidebar: profiles and ssh_config aliases
 
 let profiles = [];
-let heartbeatTimer = null;
+let presenceWs = null;
 
-function startAppHeartbeat() {
-  if (heartbeatTimer || !token()) return;
-  const beat = () => {
-    if (!token()) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
-      return;
-    }
-    api("POST", "/api/heartbeat").catch(() => {});
+function startPresence() {
+  if (presenceWs || !isAppMode() || !token()) return;
+  const ws = new WebSocket(`ws://${location.host}/api/presence`, ["maelstromssh", `token-${token()}`]);
+  presenceWs = ws;
+  ws.onclose = () => {
+    if (presenceWs === ws) presenceWs = null;
   };
-  heartbeatTimer = setInterval(beat, 15000);
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") beat();
-  });
 }
 
 async function loadHosts() {
@@ -858,7 +889,6 @@ async function loadHosts() {
     showHostErrors([e.message]);
     return;
   }
-  if (data.app_mode) startAppHeartbeat();
   profiles = data.profiles;
   $("#profiles").replaceChildren(...profiles.map((p) => el("li", {},
     el("button", { class: "host", title: `Connect to ${p.name}`,
@@ -1470,6 +1500,7 @@ $("#known-hosts-btn").addEventListener("click", () => { setSidebarOpen(false); o
 window.addEventListener("beforeunload", (e) => {
   if (tabs.some((t) => t.live)) e.preventDefault();
 });
+startPresence();
 loadHosts();
 loadSshKeys();
 loadSnippets();

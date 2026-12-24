@@ -1,8 +1,6 @@
 //! Plain HTTP endpoints: the host list, saving and deleting profiles, and
 //! streaming file downloads and uploads over an open connection.
 
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,8 +45,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// `GET /api/hosts`: saved profiles and `~/.ssh/config` aliases.
-pub async fn hosts(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
-    let app_mode = app.app_mode;
+pub async fn hosts() -> ApiResult<Json<Value>> {
     blocking(move || {
         let store = store()?;
         let mut profiles = Vec::new();
@@ -71,103 +68,9 @@ pub async fn hosts(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
             "aliases": aliases,
             "user": local_user(),
             "errors": errors,
-            "app_mode": app_mode,
         })))
     })
     .await
-}
-
-/// `GET /api/ping`: verifies a running server's identity and PID.
-pub async fn ping(State(app): State<Arc<App>>) -> Json<Value> {
-    app.touch_idle();
-    Json(json!({
-        "app": "maelstromssh",
-        "pid": std::process::id(),
-        "app_mode": app.app_mode,
-    }))
-}
-
-/// `POST /api/heartbeat`: keeps an idle `--app` server alive while a tab is open.
-pub async fn heartbeat(State(app): State<Arc<App>>) -> StatusCode {
-    app.touch_idle();
-    StatusCode::NO_CONTENT
-}
-
-#[derive(Deserialize)]
-pub struct FileForm {
-    file: String,
-}
-
-/// `POST /api/app/redirect`: schedules cleanup of a handoff redirect file
-/// created by a second `--app` launcher process.
-pub async fn app_redirect(
-    State(app): State<Arc<App>>,
-    Json(form): Json<FileForm>,
-) -> ApiResult<StatusCode> {
-    if !app.app_mode {
-        return Err(bad_request("app mode is not active"));
-    }
-    let Some(dir) = &app.runtime_dir else {
-        return Err(server_error("runtime directory is not configured"));
-    };
-    let path = validate_runtime_file(dir, &form.file, "maelstromssh-web-", ".html")
-        .map_err(bad_request)?;
-    app.touch_idle();
-    app.track_redirect(path.clone());
-    let app_cleanup = app.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(crate::REDIRECT_FILE_LIFETIME).await;
-        app_cleanup.remove_redirect(&path);
-    });
-    Ok(StatusCode::NO_CONTENT)
-}
-
-const MAX_LAUNCH_FILE_BYTES: usize = 64 * 1024;
-
-/// `POST /api/app/launch`: reads a private `0600` launch-spec file created by a
-/// second `--app` launcher process and registers it as a one-time launch id.
-pub async fn app_launch(
-    State(app): State<Arc<App>>,
-    Json(form): Json<FileForm>,
-) -> ApiResult<Json<Value>> {
-    if !app.app_mode {
-        return Err(bad_request("app mode is not active"));
-    }
-    let Some(dir) = &app.runtime_dir else {
-        return Err(server_error("runtime directory is not configured"));
-    };
-    let path = validate_runtime_file(dir, &form.file, "maelstromssh-web-launch-", ".json")
-        .map_err(bad_request)?;
-    let spec: crate::launch::LaunchSpec = blocking(move || {
-        let meta = std::fs::symlink_metadata(&path).map_err(bad_request)?;
-        crate::instance::check_metadata(
-            meta.uid(),
-            meta.mode(),
-            meta.file_type().is_symlink(),
-            meta.is_file(),
-            crate::instance::current_uid(),
-        )
-        .map_err(bad_request)?;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(bad_request)?;
-        let mut buf = Vec::new();
-        let read_res = file
-            .take(MAX_LAUNCH_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut buf);
-        let _ = std::fs::remove_file(&path);
-        read_res.map_err(bad_request)?;
-        if buf.len() > MAX_LAUNCH_FILE_BYTES {
-            return Err(bad_request("launch file is too large"));
-        }
-        serde_json::from_slice(&buf).map_err(bad_request)
-    })
-    .await?;
-    app.touch_idle();
-    let (launch, title) = app.register_launch(spec).map_err(server_error)?;
-    Ok(Json(json!({ "launch": launch, "title": title })))
 }
 
 /// `GET /api/launch/{id}`: returns the display title for a pending one-time
@@ -183,29 +86,6 @@ pub async fn launch_info(
         ));
     };
     Ok(Json(json!({ "title": title })))
-}
-
-fn validate_runtime_file(
-    dir: &std::path::Path,
-    file: &str,
-    prefix: &str,
-    suffix: &str,
-) -> Result<std::path::PathBuf, &'static str> {
-    if file.len() > 128
-        || !file.starts_with(prefix)
-        || !file.ends_with(suffix)
-        || file.contains("..")
-        || !file
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err("invalid runtime file name");
-    }
-    let mut comps = std::path::Path::new(file).components();
-    match (comps.next(), comps.next()) {
-        (Some(std::path::Component::Normal(_)), None) => Ok(dir.join(file)),
-        _ => Err("invalid runtime file path"),
-    }
 }
 
 /// `GET /api/serial-ports`: the serial ports on this machine.

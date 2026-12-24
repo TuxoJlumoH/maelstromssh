@@ -623,190 +623,129 @@ async fn default_config_disables_idle_and_reuse() {
     assert!(!app.app_mode);
     assert!(app.idle.is_none());
     assert!(app.runtime_dir.is_none());
-    assert!(!app.should_idle_exit());
+    assert!(!app.try_begin_idle_drain());
 
+    // Redacting Debug never prints the token.
+    let debug = format!("{app:?}");
+    assert!(debug.contains("[REDACTED]"));
+    assert!(!debug.contains(&"a".repeat(64)));
+
+    // Default mode creates no runtime dir, socket, or lock, and has no app routes.
     let b = bearer();
-    let r = router(app.clone())
-        .oneshot(request(
-            Method::GET,
-            "/api/ping",
-            &[("authorization", &b)],
-            Body::empty(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let body: Value = serde_json::from_str(&text(r).await).unwrap();
-    assert_eq!(body["app_mode"], false);
-
-    let r = router(app)
-        .oneshot(request(
-            Method::POST,
-            "/api/app/redirect",
-            &[
-                ("authorization", &b),
-                ("origin", ORIGIN),
-                ("content-type", "application/json"),
-            ],
-            Body::from(r#"{"file":"maelstromssh-web-8022-1.html"}"#),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn ping_and_heartbeat_require_token_and_origin() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = App::new(PORT, "a".repeat(64), true, Some(dir.path().to_path_buf()));
-    let wrong = format!("Bearer {}", "b".repeat(64));
-    let b = bearer();
-
+    let ws_proto = format!("maelstromssh, token-{}", "a".repeat(64));
     for (method, uri) in [
         (Method::GET, "/api/ping"),
-        (Method::GET, "/api/launch/some-id"),
         (Method::POST, "/api/heartbeat"),
         (Method::POST, "/api/app/redirect"),
         (Method::POST, "/api/app/launch"),
+        (Method::GET, "/api/presence"),
     ] {
-        for auth in [None, Some(wrong.as_str())] {
-            let mut headers = vec![("origin", ORIGIN)];
-            if let Some(a) = auth {
-                headers.push(("authorization", a));
-            }
-            let r = router(app.clone())
-                .oneshot(request(method.clone(), uri, &headers, Body::empty()))
-                .await
-                .unwrap();
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
-        }
+        let mut headers = ws_headers(&ws_proto);
+        headers.push(("authorization", &b));
+        headers.push(("origin", ORIGIN));
+        let r = router(app.clone())
+            .oneshot(request(method, uri, &headers, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{uri}");
     }
 
-    for (uri, body) in [
-        ("/api/heartbeat", ""),
-        (
-            "/api/app/redirect",
-            r#"{"file":"maelstromssh-web-8022-1.html"}"#,
-        ),
-        (
-            "/api/app/launch",
-            r#"{"file":"maelstromssh-web-launch-1-abc.json"}"#,
-        ),
-    ] {
-        for origin in [None, Some("http://evil.example")] {
-            let mut headers = vec![
-                ("authorization", b.as_str()),
-                ("content-type", "application/json"),
-            ];
-            if let Some(o) = origin {
-                headers.push(("origin", o));
-            }
-            let r = router(app.clone())
-                .oneshot(request(Method::POST, uri, &headers, Body::from(body)))
-                .await
-                .unwrap();
-            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{uri} {origin:?}");
-        }
-    }
+    // Default mode URL does not set &app=1; app mode URL does.
+    assert_eq!(
+        crate::build_url(8022, "tok", false, None),
+        "http://127.0.0.1:8022/#token=tok"
+    );
+    assert_eq!(
+        crate::build_url(8022, "tok", true, Some("id123")),
+        "http://127.0.0.1:8022/#token=tok&app=1&launch=id123"
+    );
 }
 
 #[tokio::test]
-async fn app_redirect_cleanup_rejects_path_traversal() {
+async fn presence_ws_checks_token_origin_and_draining() {
     let dir = tempfile::tempdir().unwrap();
     let app = App::new(PORT, "a".repeat(64), true, Some(dir.path().to_path_buf()));
-    let b = bearer();
+    let good = format!("maelstromssh, token-{}", "a".repeat(64));
+    let wrong = format!("maelstromssh, token-{}", "b".repeat(64));
 
-    for bad in [
-        "../foo.html",
-        "foo.html",
-        "maelstromssh-web-1/2.html",
-        "maelstromssh-web-..html",
-        "maelstromssh-web-1.txt",
-        r"maelstromssh-web-1\2.html",
-    ] {
-        let body = json!({ "file": bad }).to_string();
+    // Missing or wrong token -> 401.
+    for protocols in ["maelstromssh", wrong.as_str()] {
+        let mut headers = ws_headers(protocols);
+        headers.push(("origin", ORIGIN));
         let r = router(app.clone())
             .oneshot(request(
-                Method::POST,
-                "/api/app/redirect",
-                &[
-                    ("authorization", &b),
-                    ("origin", ORIGIN),
-                    ("content-type", "application/json"),
-                ],
-                Body::from(body),
+                Method::GET,
+                "/api/presence",
+                &headers,
+                Body::empty(),
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{protocols}");
     }
 
-    let r = router(app.clone())
-        .oneshot(request(
-            Method::POST,
-            "/api/app/redirect",
-            &[
-                ("authorization", &b),
-                ("origin", ORIGIN),
-                ("content-type", "application/json"),
-            ],
-            Body::from(r#"{"file":"maelstromssh-web-18999-42.html"}"#),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    assert_eq!(
-        app.redirect_files.lock().unwrap().as_slice(),
-        &[dir.path().join("maelstromssh-web-18999-42.html")]
-    );
-}
+    // Missing or wrong Origin -> 403.
+    for origin in [None, Some("http://evil.example")] {
+        let mut headers = ws_headers(&good);
+        if let Some(o) = origin {
+            headers.push(("origin", o));
+        }
+        let r = router(app.clone())
+            .oneshot(request(
+                Method::GET,
+                "/api/presence",
+                &headers,
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{origin:?}");
+    }
 
-#[tokio::test]
-async fn app_mode_ping_and_heartbeat_work() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = App::new(PORT, "a".repeat(64), true, Some(dir.path().to_path_buf()));
-    let b = bearer();
-
+    // Valid token and origin passes auth (426 without a real upgrade stream).
+    let mut headers = ws_headers(&good);
+    headers.push(("origin", ORIGIN));
     let r = router(app.clone())
         .oneshot(request(
             Method::GET,
-            "/api/ping",
-            &[("authorization", &b)],
+            "/api/presence",
+            &headers,
             Body::empty(),
         ))
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let body: Value = serde_json::from_str(&text(r).await).unwrap();
-    assert_eq!(body["app"], "maelstromssh");
-    assert_eq!(body["pid"], std::process::id());
-    assert_eq!(body["app_mode"], true);
+    assert_eq!(r.status(), StatusCode::UPGRADE_REQUIRED);
 
-    let r = router(app)
-        .oneshot(request(
-            Method::POST,
-            "/api/heartbeat",
-            &[("authorization", &b), ("origin", ORIGIN)],
-            Body::empty(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    // Once draining, both /ws and /api/presence refuse new admissions (503).
+    app.begin_shutdown();
+    for uri in ["/ws", "/api/presence"] {
+        let mut headers = ws_headers(&good);
+        headers.push(("origin", ORIGIN));
+        let r = router(app.clone())
+            .oneshot(request(Method::GET, uri, &headers, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+    }
 }
 
 #[tokio::test]
-async fn pending_launch_is_one_time_and_exposed_via_api() {
+async fn launch_ids_are_one_time_expire_and_cap_at_16() {
     let app = app();
     let b = bearer();
-    let spec = crate::launch::LaunchSpec::from_target(
-        maelstromssh_core::target::Target::tcp(
-            maelstromssh_core::config::Protocol::Telnet,
-            "switch.lan",
-            23,
-        ),
-        Some(std::path::PathBuf::from("/tmp/session.log")),
-    );
-    let (id, title) = app.register_launch(spec).unwrap();
+    let sample_spec = || {
+        crate::launch::LaunchSpec::from_target(
+            maelstromssh_core::target::Target::tcp(
+                maelstromssh_core::config::Protocol::Telnet,
+                "switch.lan",
+                23,
+            ),
+            Some(std::path::PathBuf::from("/tmp/session.log")),
+        )
+    };
+    let (id, title) = app.register_launch(sample_spec()).unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(id.bytes().all(|c| c.is_ascii_hexdigit()));
     assert_eq!(title, "telnet switch.lan:23");
 
     let r = router(app.clone())
@@ -831,7 +770,7 @@ async fn pending_launch_is_one_time_and_exposed_via_api() {
     );
     assert!(app.take_launch(&id).is_none());
 
-    let r = router(app)
+    let r = router(app.clone())
         .oneshot(request(
             Method::GET,
             &format!("/api/launch/{id}"),
@@ -841,88 +780,125 @@ async fn pending_launch_is_one_time_and_exposed_via_api() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // Expired launch entry is rejected and pruned.
+    {
+        let mut launches = app.launches.lock().unwrap();
+        launches.insert(
+            "expired123".into(),
+            crate::launch::LaunchEntry {
+                spec: sample_spec(),
+                title: "expired".into(),
+                expires: Instant::now() - Duration::from_secs(1),
+            },
+        );
+    }
+    assert!(app.peek_launch_title("expired123").is_none());
+    assert!(app.take_launch("expired123").is_none());
+
+    // Cap of 16 pending launches: 17th fails until one is consumed.
+    let mut ids = Vec::new();
+    for _ in 0..crate::MAX_PENDING_LAUNCHES {
+        ids.push(app.register_launch(sample_spec()).unwrap().0);
+    }
+    assert!(app.register_launch(sample_spec()).is_err());
+
+    assert!(app.take_launch(&ids[0]).is_some());
+    let replacement = app.register_launch(sample_spec()).unwrap().0;
+    assert_eq!(replacement.len(), 32);
 }
 
-#[tokio::test]
-async fn app_launch_validates_file_and_registers_launch() {
-    use std::os::unix::fs::PermissionsExt;
+#[test]
+fn launch_resolves_relative_paths_in_launcher_and_redacts_public_params() {
+    use maelstromssh_core::config::{AuthMethod, ForwardKind, ProfileStore, Protocol, SshConfig};
 
     let dir = tempfile::tempdir().unwrap();
-    let app = App::new(PORT, "a".repeat(64), true, Some(dir.path().to_path_buf()));
-    let b = bearer();
+    let store = ProfileStore::new(dir.path());
+    let ssh_config = SshConfig::default();
+    let cwd = dir.path().join("work");
+    std::fs::create_dir(&cwd).unwrap();
 
-    for bad in [
-        "../foo.json",
-        "foo.json",
-        "maelstromssh-web-launch-1/2.json",
-        "maelstromssh-web-1.html",
-    ] {
-        let r = router(app.clone())
-            .oneshot(request(
-                Method::POST,
-                "/api/app/launch",
-                &[
-                    ("authorization", &b),
-                    ("origin", ORIGIN),
-                    ("content-type", "application/json"),
-                ],
-                Body::from(json!({ "file": bad }).to_string()),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+    let args = Args::try_parse_from([
+        "maelstromssh-web",
+        "alice@example.com",
+        "-i",
+        "keys/id_test",
+        "--log",
+        "logs/out.log",
+        "-J",
+        "bastion",
+        "-L",
+        "8080:localhost:80",
+    ])
+    .unwrap();
+    let spec = crate::launch::resolve_launch_spec_in(&args, &store, &ssh_config, Some(&cwd))
+        .unwrap()
+        .unwrap();
+
+    // Relative identity and log paths were resolved against `cwd`.
+    match &spec.auth {
+        AuthMethod::Auto { identities } => {
+            assert_eq!(
+                identities,
+                &[cwd.join("keys/id_test").display().to_string()]
+            );
+        }
+        other => panic!("unexpected auth: {other:?}"),
     }
-
-    // Reject 0644 files.
-    let spec = crate::launch::LaunchSpec::from_target(
-        maelstromssh_core::target::Target::tcp(
-            maelstromssh_core::config::Protocol::Raw,
-            "10.0.0.2",
-            4001,
-        ),
-        None,
+    assert_eq!(
+        spec.log.as_deref(),
+        Some(cwd.join("logs/out.log").as_path())
     );
-    let bad_file = dir.path().join("maelstromssh-web-launch-bad.json");
-    std::fs::write(&bad_file, serde_json::to_vec(&spec).unwrap()).unwrap();
-    std::fs::set_permissions(&bad_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let r = router(app.clone())
-        .oneshot(request(
-            Method::POST,
-            "/api/app/launch",
-            &[
-                ("authorization", &b),
-                ("origin", ORIGIN),
-                ("content-type", "application/json"),
-            ],
-            Body::from(r#"{"file":"maelstromssh-web-launch-bad.json"}"#),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
 
-    // Valid 0600 file succeeds and is deleted after registration.
-    let good_file = dir.path().join("maelstromssh-web-launch-good.json");
-    std::fs::write(&good_file, serde_json::to_vec(&spec).unwrap()).unwrap();
-    std::fs::set_permissions(&good_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let r = router(app.clone())
-        .oneshot(request(
-            Method::POST,
-            "/api/app/launch",
-            &[
-                ("authorization", &b),
-                ("origin", ORIGIN),
-                ("content-type", "application/json"),
-            ],
-            Body::from(r#"{"file":"maelstromssh-web-launch-good.json"}"#),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let body: Value = serde_json::from_str(&text(r).await).unwrap();
-    let id = body["launch"].as_str().unwrap();
-    assert_eq!(body["title"], "raw 10.0.0.2:4001");
-    assert!(!good_file.exists());
-    assert!(app.take_launch(id).is_some());
+    // Public params include protocol/target/port/jump/forwards/log=true, never local paths.
+    let params = spec.public_params();
+    assert_eq!(params.protocol, Protocol::Ssh);
+    assert_eq!(params.target, "alice@example.com");
+    assert_eq!(params.port, Some(22));
+    assert!(params.jump.as_deref().unwrap().ends_with("@bastion:22"));
+    assert_eq!(params.forwards.len(), 1);
+    assert_eq!(params.forwards[0].kind, ForwardKind::Local);
+    assert!(params.log);
+    let json = serde_json::to_string(&params).unwrap();
+    assert!(!json.contains("id_test"));
+    assert!(!json.contains("out.log"));
+
+    // PublicKey auth must not emit auth="key" without an identity path.
+    let key_args = Args::try_parse_from([
+        "maelstromssh-web",
+        "alice@example.com",
+        "--auth",
+        "key",
+        "-i",
+        "keys/id_test",
+    ])
+    .unwrap();
+    let key_spec =
+        crate::launch::resolve_launch_spec_in(&key_args, &store, &ssh_config, Some(&cwd))
+            .unwrap()
+            .unwrap();
+    assert_eq!(key_spec.public_params().auth, None);
+
+    // Serial public params preserve device and serial settings.
+    let serial_args = Args::try_parse_from([
+        "maelstromssh-web",
+        "/dev/ttyUSB0",
+        "--serial",
+        "-b",
+        "115200",
+        "--log",
+        "/tmp/serial.log",
+    ])
+    .unwrap();
+    let serial_spec =
+        crate::launch::resolve_launch_spec_in(&serial_args, &store, &ssh_config, Some(&cwd))
+            .unwrap()
+            .unwrap();
+    let serial_params = serial_spec.public_params();
+    assert_eq!(serial_params.protocol, Protocol::Serial);
+    assert_eq!(serial_params.target, "/dev/ttyUSB0");
+    assert_eq!(serial_params.serial.unwrap().baud, 115_200);
+    assert!(serial_params.log);
 }
 
 #[test]

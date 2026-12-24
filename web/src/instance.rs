@@ -1,37 +1,36 @@
-//! Single-instance discovery and safe token sharing for `--app` mode.
+//! Single-instance discovery and hand-off for `--app` mode over a private
+//! Unix control socket.
 //!
-//! Only used when `--app` is passed. Stores `{ pid, port, token }` in a `0600`
-//! file inside `$XDG_RUNTIME_DIR` (or a `0700` per-UID temp subdirectory),
-//! serialized under an exclusive `flock` and verified via ownership, mode,
-//! PID liveness, and an authenticated `/api/ping` HTTP probe.
+//! Only used when `--app` is passed. Never writes the bearer token to a
+//! persistent JSON file, never probes TCP listeners, and never accepts file
+//! paths from clients.
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::ffi::OsStr;
+use std::io::{ErrorKind, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio_util::sync::CancellationToken;
 
-const LOCK_FILE: &str = "maelstromssh-web-app.lock";
-const INSTANCE_FILE: &str = "maelstromssh-web-app.json";
-const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-const MAX_INSTANCE_BYTES: usize = 4096;
-const MAX_HTTP_BYTES: usize = 16 * 1024;
+use crate::App;
 
-/// Coordinates and bearer token of a running `--app` server.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct InstanceRecord {
-    pub pid: u32,
-    pub port: u16,
-    pub token: String,
-}
+const LOCK_FILE: &str = "web-app.lock";
+const SOCK_FILE: &str = "web-app.sock";
+const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const LAUNCHER_STARTUP_WAIT: Duration = Duration::from_secs(3);
+const LAUNCHER_DRAIN_WAIT: Duration = Duration::from_secs(7);
+const RETRY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Exclusive `flock` guard held across instance discovery, port bind, and
-/// instance-file write so rapid desktop launches do not race.
+/// Exclusive `flock` guard on `web-app.lock` held for the entire server
+/// lifetime. The lock file itself is never unlinked.
 pub struct LockGuard(std::fs::File);
 
 impl Drop for LockGuard {
@@ -43,30 +42,61 @@ impl Drop for LockGuard {
     }
 }
 
-/// Removes `maelstromssh-web-app.json` on drop only if its `pid` still matches
-/// this process.
-pub struct InstanceGuard {
-    path: PathBuf,
-    pid: u32,
+/// Request sent by a `--app` launcher over `web-app.sock`.
+#[derive(Serialize, Deserialize)]
+pub struct ControlRequest {
+    #[serde(default)]
+    pub launch: Option<crate::launch::LaunchSpec>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub no_browser: bool,
 }
 
-impl Drop for InstanceGuard {
-    fn drop(&mut self) {
-        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
-            return;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return;
-        }
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
-            return;
-        };
-        if let Ok(record) = serde_json::from_str::<InstanceRecord>(&text)
-            && record.pid == self.pid
-        {
-            let _ = std::fs::remove_file(&self.path);
+/// Reply sent by the `--app` server over `web-app.sock`.
+#[derive(Serialize, Deserialize)]
+pub struct ControlResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub draining: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl ControlResponse {
+    fn error(msg: impl Into<String>) -> Self {
+        Self {
+            redirect: None,
+            port: None,
+            error: Some(msg.into()),
+            draining: false,
         }
     }
+
+    fn draining() -> Self {
+        Self {
+            redirect: None,
+            port: None,
+            error: Some("server is shutting down".into()),
+            draining: true,
+        }
+    }
+}
+
+/// Outcome of trying to become the `--app` server or hand off to a running one.
+pub enum AcquireOrHandoff {
+    Server(LockGuard),
+    HandedOff {
+        redirect: Option<PathBuf>,
+        port: Option<u16>,
+    },
 }
 
 /// Effective UID of the current process.
@@ -75,23 +105,52 @@ pub fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Resolves and validates the private `0700` runtime directory.
-///
-/// Prefers `$XDG_RUNTIME_DIR` when `override_dir` is `None`; otherwise creates a
-/// `0700` per-UID subdirectory in `std::env::temp_dir()`.
-pub fn runtime_dir(override_dir: Option<&Path>) -> Result<PathBuf> {
+/// Resolves and validates the private `0700` runtime directory
+/// (`$XDG_RUNTIME_DIR/maelstromssh` or `<temp_dir>/maelstromssh-<uid>`).
+pub fn runtime_dir() -> Result<PathBuf> {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR");
+    let temp = std::env::temp_dir();
+    runtime_dir_from(xdg.as_deref(), &temp)
+}
+
+/// Resolves and validates the private `0700` runtime directory from explicit
+/// `XDG_RUNTIME_DIR` and `temp_dir` values.
+pub fn runtime_dir_from(xdg_runtime_dir: Option<&OsStr>, temp_dir: &Path) -> Result<PathBuf> {
     let uid = current_uid();
-    let dir = match override_dir {
-        Some(dir) => dir.to_path_buf(),
-        None => match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-            Some(xdg) => PathBuf::from(xdg),
-            None => std::env::temp_dir().join(format!("maelstromssh-{uid}")),
-        },
+    let dir = match xdg_runtime_dir.filter(|v| !v.is_empty()) {
+        Some(xdg) => {
+            let xdg_path = Path::new(xdg);
+            if !xdg_path.is_absolute() {
+                bail!(
+                    "XDG_RUNTIME_DIR {} must be an absolute path",
+                    xdg_path.display()
+                );
+            }
+            let meta = std::fs::symlink_metadata(xdg_path)
+                .with_context(|| format!("inspecting XDG_RUNTIME_DIR {}", xdg_path.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!(
+                    "XDG_RUNTIME_DIR {} is not a real directory",
+                    xdg_path.display()
+                );
+            }
+            if meta.uid() != uid {
+                bail!(
+                    "XDG_RUNTIME_DIR {} is not owned by current user",
+                    xdg_path.display()
+                );
+            }
+            xdg_path.join("maelstromssh")
+        }
+        None => temp_dir.join(format!("maelstromssh-{uid}")),
     };
     ensure_private_dir(&dir, uid)
 }
 
-fn ensure_private_dir(dir: &Path, expected_uid: u32) -> Result<PathBuf> {
+/// Creates `dir` with mode `0700` if missing, or verifies that the existing
+/// object is a real directory owned by `expected_uid` with `mode & 0o077 == 0`.
+/// Unsafe existing objects are rejected without deleting them.
+pub fn ensure_private_dir(dir: &Path, expected_uid: u32) -> Result<PathBuf> {
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -118,529 +177,538 @@ fn ensure_private_dir(dir: &Path, expected_uid: u32) -> Result<PathBuf> {
     Ok(dir.to_path_buf())
 }
 
-/// Path to the single-instance metadata file inside `dir`.
-pub fn instance_path(dir: &Path) -> PathBuf {
-    dir.join(INSTANCE_FILE)
+/// Path to the Unix control socket inside `dir`.
+pub fn socket_path(dir: &Path) -> PathBuf {
+    dir.join(SOCK_FILE)
 }
 
-/// Acquires an exclusive advisory `flock` on `dir/maelstromssh-web-app.lock`.
-pub fn acquire_lock(dir: &Path) -> Result<LockGuard> {
+/// Tries to acquire a non-blocking exclusive `flock` on `dir/web-app.lock`.
+/// Returns `Ok(None)` if another process currently holds the lock.
+/// Never unlinks `web-app.lock`.
+pub fn try_acquire_lock(dir: &Path) -> Result<Option<LockGuard>> {
     let lock_path = dir.join(LOCK_FILE);
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&lock_path)
         .with_context(|| format!("opening {}", lock_path.display()))?;
     let meta = file.metadata()?;
-    if meta.uid() != current_uid() || (meta.mode() & 0o077) != 0 {
+    if !meta.is_file() || meta.uid() != current_uid() || (meta.mode() & 0o077) != 0 {
         bail!(
-            "lock file {} has unsafe ownership or mode",
+            "lock file {} has unsafe type, ownership, or mode",
             lock_path.display()
         );
     }
     loop {
         // SAFETY: `file` is a valid open descriptor.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
-            return Ok(LockGuard(file));
+            return Ok(Some(LockGuard(file)));
         }
         let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EINTR) {
-            return Err(err).context("locking instance file");
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EWOULDBLOCK) => return Ok(None),
+            _ => return Err(err).context("locking web-app.lock"),
         }
     }
 }
 
-/// Validates file metadata before trusting an instance record.
-pub fn check_metadata(
-    uid: u32,
-    mode: u32,
-    is_symlink: bool,
-    is_file: bool,
-    expected_uid: u32,
-) -> Result<()> {
-    if is_symlink {
-        bail!("instance file must not be a symlink");
-    }
-    if !is_file {
-        bail!("instance file must be a regular file");
-    }
-    if uid != expected_uid {
-        bail!("instance file has unexpected owner");
-    }
-    if (mode & 0o077) != 0 {
-        bail!(
-            "instance file permissions ({:04o}) are too open",
-            mode & 0o7777
-        );
-    }
-    Ok(())
-}
-
-/// Reads and validates an existing instance record without probing the socket.
-pub fn read_valid_record(path: &Path, expected_uid: u32) -> Result<InstanceRecord> {
-    let meta = std::fs::symlink_metadata(path)?;
-    check_metadata(
-        meta.uid(),
-        meta.mode(),
-        meta.file_type().is_symlink(),
-        meta.is_file(),
-        expected_uid,
-    )?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    let mut buf = Vec::new();
-    file.take(MAX_INSTANCE_BYTES as u64 + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() > MAX_INSTANCE_BYTES {
-        bail!("instance file is unexpectedly large");
-    }
-    let record: InstanceRecord = serde_json::from_slice(&buf)?;
-    if record.port == 0 {
-        bail!("instance port is zero");
-    }
-    if record.pid == 0 || i32::try_from(record.pid).is_err() {
-        bail!("instance pid is invalid");
-    }
-    if record.token.len() != 64 || !record.token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("instance token is invalid");
-    }
-    Ok(record)
-}
-
-/// Returns `true` if `pid` refers to a live process.
-pub fn is_pid_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: `kill(pid, 0)` only checks existence and permission without sending a signal.
-    let rc = unsafe { libc::kill(pid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    matches!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::EPERM)
-    )
-}
-
-/// Probes `127.0.0.1:{port}/api/ping` with `token` and checks that it answers
-/// as MaelstromSSH with `expected_pid`.
-pub fn probe_instance(port: u16, token: &str, expected_pid: u32) -> Result<()> {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT)?;
-    stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
-    stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
-
-    let req = format!(
-        "GET /api/ping HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         Authorization: Bearer {token}\r\n\
-         Connection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes())?;
-
-    let (status, body) = read_http_response(&mut stream)?;
-    if status != 200 {
-        bail!("ping returned HTTP {status}");
-    }
-    let v: Value = serde_json::from_slice(&body)?;
-    if v.get("app").and_then(Value::as_str) != Some("maelstromssh") {
-        bail!("ping response is not maelstromssh");
-    }
-    if v.get("pid").and_then(Value::as_u64) != Some(u64::from(expected_pid)) {
-        bail!("ping pid mismatch");
-    }
-    Ok(())
-}
-
-/// Notifies a running `--app` server to schedule cleanup for `filename`.
-pub fn register_redirect(port: u16, token: &str, filename: &str) -> Result<()> {
-    let body = serde_json::json!({ "file": filename });
-    let (status, _) = post_local_json(port, token, "/api/app/redirect", &body)?;
-    if status != 200 && status != 204 {
-        bail!("redirect registration returned HTTP {status}");
-    }
-    Ok(())
-}
-
-/// Hands a CLI launch spec to a running `--app` server through a private
-/// `0600` file inside `dir`, returning the one-time launch id.
-pub fn register_launch(
-    dir: &Path,
-    port: u16,
-    token: &str,
-    spec: &crate::launch::LaunchSpec,
-) -> Result<String> {
-    let suffix = random_hex_suffix()?;
-    let filename = format!(
-        "maelstromssh-web-launch-{}-{suffix}.json",
-        std::process::id()
-    );
-    let path = dir.join(&filename);
-    let json = serde_json::to_vec(spec)?;
-    write_private_file(&path, &json)?;
-
-    let body = serde_json::json!({ "file": filename });
-    let res = post_local_json(port, token, "/api/app/launch", &body);
-    let (status, resp) = match res {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = std::fs::remove_file(&path);
-            return Err(e);
+/// Removes a stale `web-app.sock` (only when held by the lock holder) and
+/// binds a new Unix control socket listener. Refuses unsafe non-socket objects
+/// instead of deleting them.
+pub fn bind_control_socket(dir: &Path, _lock: &LockGuard) -> Result<UnixListener> {
+    let sock_path = socket_path(dir);
+    match std::fs::symlink_metadata(&sock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_socket()
+                || meta.uid() != current_uid()
+            {
+                bail!(
+                    "control socket {} is unsafe; refusing to remove",
+                    sock_path.display()
+                );
+            }
+            std::fs::remove_file(&sock_path)
+                .with_context(|| format!("removing stale {}", sock_path.display()))?;
         }
-    };
-    if status != 200 {
-        let _ = std::fs::remove_file(&path);
-        bail!("launch registration returned HTTP {status}");
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", sock_path.display())),
     }
-    let v: Value = serde_json::from_slice(&resp)?;
-    let id = v
-        .get("launch")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .context("missing launch id in response")?;
-    Ok(id.to_string())
+    let listener = UnixListener::bind(&sock_path)
+        .with_context(|| format!("binding control socket {}", sock_path.display()))?;
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting permissions on {}", sock_path.display()))?;
+    Ok(listener)
 }
 
-fn post_local_json(port: u16, token: &str, path: &str, body: &Value) -> Result<(u16, Vec<u8>)> {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT)?;
-    stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
-    stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
-
-    let body = body.to_string();
-    let req = format!(
-        "POST {path} HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         Origin: http://127.0.0.1:{port}\r\n\
-         Authorization: Bearer {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n\
-         {body}",
-        body.len()
+/// Creates a fresh random-named `0600` redirect file (`O_EXCL | O_NOFOLLOW`)
+/// inside `dir` containing a meta-refresh redirect to `url`.
+pub fn create_redirect_file(dir: &Path, url: &str) -> Result<PathBuf> {
+    let suffix = random_hex_16()?;
+    let path = dir.join(format!("maelstromssh-web-redirect-{suffix}.html"));
+    let page = format!(
+        "<!doctype html><meta http-equiv=\"refresh\" content=\"0;url={url}\">\
+         <title>MaelstromSSH</title><a href=\"{url}\">Open MaelstromSSH</a>\n"
     );
-    stream.write_all(req.as_bytes())?;
-    read_http_response(&mut stream)
-}
-
-fn random_hex_suffix() -> Result<String> {
-    let mut rand = [0u8; 6];
-    getrandom::fill(&mut rand).map_err(|e| anyhow::anyhow!("random suffix: {e}"))?;
-    Ok(rand.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
     let write_res = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
         .and_then(|mut f| {
-            f.write_all(data)?;
+            f.write_all(page.as_bytes())?;
             f.flush()
         });
     if let Err(e) = write_res {
-        let _ = std::fs::remove_file(path);
-        return Err(e).with_context(|| format!("writing {}", path.display()));
+        let _ = std::fs::remove_file(&path);
+        return Err(e).with_context(|| format!("writing redirect file {}", path.display()));
     }
+    Ok(path)
+}
+
+fn random_hex_16() -> Result<String> {
+    let mut rand = [0u8; 16];
+    getrandom::fill(&mut rand).map_err(|e| anyhow::anyhow!("random suffix: {e}"))?;
+    Ok(rand.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Runs the control socket accept loop until `cancel` fires.
+pub async fn serve_control_socket(
+    app: Arc<App>,
+    listener: UnixListener,
+    cancel: CancellationToken,
+) {
+    loop {
+        let stream = tokio::select! {
+            _ = cancel.cancelled() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _addr)) => stream,
+                Err(e) => {
+                    tracing::warn!("control socket accept error: {e}");
+                    continue;
+                }
+            }
+        };
+        let app = app.clone();
+        tokio::spawn(async move {
+            handle_control_connection(app, stream).await;
+        });
+    }
+}
+
+async fn handle_control_connection(app: Arc<App>, mut stream: UnixStream) {
+    let Ok(cred) = stream.peer_cred() else {
+        return;
+    };
+    if cred.uid() != current_uid() {
+        return;
+    }
+
+    let mut line_buf = Vec::new();
+    let read_res = tokio::time::timeout(CONTROL_IO_TIMEOUT, async {
+        let mut reader = BufReader::new(&mut stream).take(MAX_CONTROL_LINE_BYTES as u64 + 1);
+        reader.read_until(b'\n', &mut line_buf).await
+    })
+    .await;
+
+    match read_res {
+        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+        Ok(Ok(_)) => {}
+    }
+
+    if line_buf.len() > MAX_CONTROL_LINE_BYTES {
+        let _ = write_control_response(
+            &mut stream,
+            &ControlResponse::error("control request too large"),
+        )
+        .await;
+        return;
+    }
+
+    let req: ControlRequest = match serde_json::from_slice(&line_buf) {
+        Ok(req) => req,
+        Err(e) => {
+            let _ = write_control_response(
+                &mut stream,
+                &ControlResponse::error(format!("invalid control request: {e}")),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let response = process_control_request(&app, req);
+    let _ = write_control_response(&mut stream, &response).await;
+}
+
+fn process_control_request(app: &Arc<App>, req: ControlRequest) -> ControlResponse {
+    if !app.try_admit_control() {
+        return ControlResponse::draining();
+    }
+    if let Some(req_port) = req.port
+        && req_port != app.port
+    {
+        return ControlResponse::error(format!(
+            "an app instance is already running on port {} (requested port {req_port})",
+            app.port
+        ));
+    }
+    let launch_id = match req.launch {
+        Some(spec) if !req.no_browser => match app.register_launch(spec) {
+            Ok((id, _title)) => Some(id),
+            Err(e) => return ControlResponse::error(e.to_string()),
+        },
+        _ => None,
+    };
+    if req.no_browser {
+        return ControlResponse {
+            redirect: None,
+            port: Some(app.port),
+            error: None,
+            draining: false,
+        };
+    }
+    let Some(dir) = app.runtime_dir.as_deref() else {
+        return ControlResponse::error("runtime directory is not configured");
+    };
+    let url = crate::build_url(app.port, &app.token, true, launch_id.as_deref());
+    match app.create_and_track_redirect(dir, &url) {
+        Ok(path) => ControlResponse {
+            redirect: Some(path.to_string_lossy().into_owned()),
+            port: Some(app.port),
+            error: None,
+            draining: false,
+        },
+        Err(e) => ControlResponse::error(e.to_string()),
+    }
+}
+
+async fn write_control_response(stream: &mut UnixStream, resp: &ControlResponse) -> Result<()> {
+    let mut line = serde_json::to_vec(resp)?;
+    line.push(b'\n');
+    tokio::time::timeout(CONTROL_IO_TIMEOUT, async {
+        stream.write_all(&line).await?;
+        stream.flush().await
+    })
+    .await
+    .context("control socket write timed out")??;
     Ok(())
 }
 
-fn read_http_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>)> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
-    let mut header_end = None;
-    let mut content_length: Option<usize> = None;
+enum ControlConnectError {
+    Transient(anyhow::Error),
+    Fatal(anyhow::Error),
+}
 
-    while buf.len() < MAX_HTTP_BYTES {
-        let n = match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let take = n.min(MAX_HTTP_BYTES - buf.len());
-        buf.extend_from_slice(&chunk[..take]);
-        if header_end.is_none()
-            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+async fn send_control_request(
+    sock_path: &Path,
+    req: &ControlRequest,
+) -> std::result::Result<ControlResponse, ControlConnectError> {
+    let mut stream = match UnixStream::connect(sock_path).await {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+            ) =>
         {
-            let end = pos + 4;
-            header_end = Some(end);
-            let head = String::from_utf8_lossy(&buf[..pos]);
-            for line in head.lines().skip(1) {
-                if let Some((name, val)) = line.split_once(':')
-                    && name.trim().eq_ignore_ascii_case("content-length")
-                    && let Ok(len) = val.trim().parse::<usize>()
-                {
-                    content_length = Some(len);
+            return Err(ControlConnectError::Transient(e.into()));
+        }
+        Err(e) => return Err(ControlConnectError::Fatal(e.into())),
+    };
+
+    let cred = stream
+        .peer_cred()
+        .map_err(|e| ControlConnectError::Fatal(e.into()))?;
+    if cred.uid() != current_uid() {
+        return Err(ControlConnectError::Fatal(anyhow::anyhow!(
+            "control socket owner mismatch"
+        )));
+    }
+
+    let mut payload = serde_json::to_vec(req).map_err(|e| ControlConnectError::Fatal(e.into()))?;
+    payload.push(b'\n');
+
+    let io_res = tokio::time::timeout(CONTROL_IO_TIMEOUT, async {
+        stream.write_all(&payload).await?;
+        stream.flush().await?;
+        let mut resp_line = Vec::new();
+        let mut reader = BufReader::new(&mut stream).take(MAX_CONTROL_LINE_BYTES as u64 + 1);
+        let n = reader.read_until(b'\n', &mut resp_line).await?;
+        Ok::<_, std::io::Error>((n, resp_line))
+    })
+    .await;
+
+    let (n, resp_line) = match io_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionAborted
+            ) =>
+        {
+            return Err(ControlConnectError::Transient(e.into()));
+        }
+        Ok(Err(e)) => return Err(ControlConnectError::Fatal(e.into())),
+        Err(_) => {
+            return Err(ControlConnectError::Transient(anyhow::anyhow!(
+                "control socket timed out"
+            )));
+        }
+    };
+
+    if n == 0 {
+        return Err(ControlConnectError::Transient(anyhow::anyhow!(
+            "control socket closed without reply"
+        )));
+    }
+    if resp_line.len() > MAX_CONTROL_LINE_BYTES {
+        return Err(ControlConnectError::Fatal(anyhow::anyhow!(
+            "control reply too large"
+        )));
+    }
+    serde_json::from_slice(&resp_line).map_err(|e| ControlConnectError::Fatal(e.into()))
+}
+
+/// Acquires the `--app` lifetime lock to become the server, or hands off the
+/// request to an already-running `--app` instance over `web-app.sock`.
+///
+/// Retries briefly while another launcher is starting up, and waits up to
+/// [`LAUNCHER_DRAIN_WAIT`] if the running server is currently draining.
+pub async fn acquire_or_handoff(dir: &Path, req: &ControlRequest) -> Result<AcquireOrHandoff> {
+    let sock_path = socket_path(dir);
+    let start = Instant::now();
+    let mut deadline = start + LAUNCHER_STARTUP_WAIT;
+
+    loop {
+        if let Some(lock) = try_acquire_lock(dir)? {
+            return Ok(AcquireOrHandoff::Server(lock));
+        }
+        let last_err = match send_control_request(&sock_path, req).await {
+            Ok(resp) => {
+                if resp.draining {
+                    deadline = deadline.max(start + LAUNCHER_DRAIN_WAIT);
+                    anyhow::anyhow!("running instance is shutting down")
+                } else if let Some(err) = resp.error {
+                    bail!("{err}");
+                } else {
+                    return Ok(AcquireOrHandoff::HandedOff {
+                        redirect: resp.redirect.map(PathBuf::from),
+                        port: resp.port,
+                    });
                 }
             }
+            Err(ControlConnectError::Transient(e)) => e,
+            Err(ControlConnectError::Fatal(e)) => return Err(e),
+        };
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for running maelstromssh-web --app instance: {last_err}");
         }
-        if let (Some(end), Some(len)) = (header_end, content_length)
-            && buf.len() >= end + len
-        {
-            break;
-        }
+        tokio::time::sleep(RETRY_POLL_INTERVAL).await;
     }
-
-    let Some(end) = header_end else {
-        bail!("incomplete HTTP response");
-    };
-    let head = std::str::from_utf8(&buf[..end]).context("non-UTF-8 HTTP headers")?;
-    let status_line = head.lines().next().unwrap_or("");
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .context("invalid HTTP status line")?;
-    let body = match content_length {
-        Some(len) => {
-            let avail = buf.len().saturating_sub(end).min(len);
-            buf[end..end + avail].to_vec()
-        }
-        None => buf[end..].to_vec(),
-    };
-    Ok((status, body))
-}
-
-/// Checks for a live `--app` instance in `dir`; removes stale files and returns
-/// `None` if validation, PID liveness, or `/api/ping` fails.
-pub fn discover_or_cleanup(dir: &Path, expected_uid: u32) -> Option<InstanceRecord> {
-    let path = instance_path(dir);
-    if let Err(e) = std::fs::symlink_metadata(&path)
-        && e.kind() == ErrorKind::NotFound
-    {
-        return None;
-    }
-    let valid = read_valid_record(&path, expected_uid)
-        .ok()
-        .filter(|rec| is_pid_alive(rec.pid))
-        .filter(|rec| probe_instance(rec.port, &rec.token, rec.pid).is_ok());
-    if valid.is_none() {
-        let _ = std::fs::remove_file(&path);
-    }
-    valid
-}
-
-/// Atomically writes `record` to `dir/maelstromssh-web-app.json` with `0600`
-/// permissions and returns a guard that removes it on drop.
-pub fn write_instance_record(dir: &Path, record: &InstanceRecord) -> Result<InstanceGuard> {
-    let suffix = random_hex_suffix()?;
-    let tmp = dir.join(format!("maelstromssh-web-app.{}.{suffix}.tmp", record.pid));
-    let json = serde_json::to_vec(record)?;
-    write_private_file(&tmp, &json)?;
-    let dest = instance_path(dir);
-    if let Err(e) = std::fs::rename(&tmp, &dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("renaming to {}", dest.display()));
-    }
-    Ok(InstanceGuard {
-        path: dest,
-        pid: record.pid,
-    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
-    fn sample_record(pid: u32, port: u16) -> InstanceRecord {
-        InstanceRecord {
-            pid,
-            port,
-            token: "a".repeat(64),
-        }
-    }
-
     #[test]
-    fn writes_0600_instance_file_and_reads_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let rec = sample_record(std::process::id(), 8022);
-        let _guard = write_instance_record(dir.path(), &rec).unwrap();
-
-        let path = instance_path(dir.path());
-        let meta = std::fs::symlink_metadata(&path).unwrap();
-        assert!(meta.is_file());
-        assert!(!meta.file_type().is_symlink());
-        assert_eq!(meta.mode() & 0o777, 0o600);
-
-        let read = read_valid_record(&path, current_uid()).unwrap();
-        assert_eq!(read, rec);
-    }
-
-    #[test]
-    fn rejects_unsafe_permissions_and_symlinks() {
-        let dir = tempfile::tempdir().unwrap();
+    fn runtime_dir_rejects_symlinks_wrong_mode_and_non_dirs() {
+        let base = tempfile::tempdir().unwrap();
         let uid = current_uid();
 
-        // 0644 permissions must be rejected.
-        let path = instance_path(dir.path());
-        let json = serde_json::to_vec(&sample_record(std::process::id(), 8022)).unwrap();
-        std::fs::write(&path, &json).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(read_valid_record(&path, uid).is_err());
+        // Symlink as runtime dir -> rejected without deleting.
+        let target = base.path().join("real-target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let symlink_dir = base.path().join("sym-dir");
+        std::os::unix::fs::symlink(&target, &symlink_dir).unwrap();
+        assert!(ensure_private_dir(&symlink_dir, uid).is_err());
+        assert!(std::fs::symlink_metadata(&symlink_dir).is_ok());
 
-        // Symlink must be rejected even if target is 0600.
-        let real = dir.path().join("real.json");
-        std::fs::write(&real, &json).unwrap();
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&real, &path).unwrap();
-        assert!(read_valid_record(&path, uid).is_err());
+        // Wrong mode (0755) -> rejected without deleting.
+        let open_dir = base.path().join("open-dir");
+        std::fs::create_dir(&open_dir).unwrap();
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_private_dir(&open_dir, uid).is_err());
+        assert!(open_dir.is_dir());
+
+        // Regular file (not a dir) -> rejected without deleting.
+        let file_obj = base.path().join("not-a-dir");
+        std::fs::write(&file_obj, b"keep").unwrap();
+        std::fs::set_permissions(&file_obj, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(ensure_private_dir(&file_obj, uid).is_err());
+        assert_eq!(std::fs::read(&file_obj).unwrap(), b"keep");
+
+        // Wrong expected UID -> rejected.
+        let ok_dir = base.path().join("ok-dir");
+        assert!(ensure_private_dir(&ok_dir, uid).is_ok());
+        assert!(ensure_private_dir(&ok_dir, uid.wrapping_add(1)).is_err());
     }
 
     #[test]
-    fn rejects_wrong_uid_if_differing() {
-        let uid = current_uid();
-        assert!(check_metadata(uid, 0o100_600, false, true, uid).is_ok());
-        assert!(check_metadata(uid.wrapping_add(1), 0o100_600, false, true, uid).is_err());
-        assert!(check_metadata(uid, 0o100_640, false, true, uid).is_err());
-        assert!(check_metadata(uid, 0o100_604, false, true, uid).is_err());
-        assert!(check_metadata(uid, 0o100_600, true, false, uid).is_err());
-        assert!(check_metadata(uid, 0o040_700, false, false, uid).is_err());
-    }
-
-    #[test]
-    fn stale_dead_pid_is_detected_and_removed() {
-        let dir = tempfile::tempdir().unwrap();
-        // Spawn a short-lived child and wait for it so its PID is guaranteed dead.
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let dead_pid = child.id();
-        let _ = child.wait();
-
-        let guard = write_instance_record(dir.path(), &sample_record(dead_pid, 8022)).unwrap();
-        std::mem::forget(guard);
-        let path = instance_path(dir.path());
-        assert!(path.exists());
-
-        assert!(discover_or_cleanup(dir.path(), current_uid()).is_none());
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn stale_unresponsive_or_foreign_port_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
+    fn runtime_dir_from_validates_xdg_and_falls_back_to_temp() {
+        let xdg = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let uid = current_uid();
 
-        // Listener that closes immediately.
-        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
-            let _ = listener.accept();
-        });
-        let guard =
-            write_instance_record(dir.path(), &sample_record(std::process::id(), port)).unwrap();
-        std::mem::forget(guard);
-        assert!(discover_or_cleanup(dir.path(), uid).is_none());
-        assert!(!instance_path(dir.path()).exists());
-        handle.join().unwrap();
+        // Relative XDG_RUNTIME_DIR -> rejected.
+        assert!(runtime_dir_from(Some(OsStr::new("relative/dir")), temp.path()).is_err());
 
-        // Foreign HTTP server returning 200 OK without `"app":"maelstromssh"`.
-        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
-            if let Ok((mut s, _)) = listener.accept() {
-                let mut req = [0u8; 512];
-                let _ = s.read(&mut req);
-                let _ = s.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"app\":\"bad\"}",
-                );
-            }
-        });
-        let guard =
-            write_instance_record(dir.path(), &sample_record(std::process::id(), port)).unwrap();
-        std::mem::forget(guard);
-        assert!(discover_or_cleanup(dir.path(), uid).is_none());
-        assert!(!instance_path(dir.path()).exists());
-        handle.join().unwrap();
+        // Symlink as XDG_RUNTIME_DIR -> rejected.
+        let sym_xdg = temp.path().join("sym-xdg");
+        std::os::unix::fs::symlink(xdg.path(), &sym_xdg).unwrap();
+        assert!(runtime_dir_from(Some(sym_xdg.as_os_str()), temp.path()).is_err());
+
+        // Valid XDG_RUNTIME_DIR -> creates <xdg>/maelstromssh with 0700.
+        let resolved = runtime_dir_from(Some(xdg.path().as_os_str()), temp.path()).unwrap();
+        assert_eq!(resolved, xdg.path().join("maelstromssh"));
+        let meta = std::fs::symlink_metadata(&resolved).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o700);
+
+        // Unset XDG_RUNTIME_DIR -> creates <temp>/maelstromssh-<uid> with 0700.
+        let fallback = runtime_dir_from(None, temp.path()).unwrap();
+        assert_eq!(fallback, temp.path().join(format!("maelstromssh-{uid}")));
+        let meta = std::fs::symlink_metadata(&fallback).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn second_lock_attempt_fails_while_first_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = try_acquire_lock(dir.path()).unwrap();
+        assert!(first.is_some());
+
+        // While first is held, second non-blocking attempt returns None.
+        let second = try_acquire_lock(dir.path()).unwrap();
+        assert!(second.is_none());
+
+        // Lock file remains on disk after drop (never unlinked), and a new
+        // attempt succeeds once dropped.
+        drop(first);
+        assert!(dir.path().join(LOCK_FILE).exists());
+        let third = try_acquire_lock(dir.path()).unwrap();
+        assert!(third.is_some());
+    }
+
+    #[test]
+    fn bind_control_socket_refuses_unsafe_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = try_acquire_lock(dir.path()).unwrap().unwrap();
+        let sock = socket_path(dir.path());
+        std::fs::write(&sock, b"not a socket").unwrap();
+
+        assert!(bind_control_socket(dir.path(), &lock).is_err());
+        // Must not delete unsafe existing object.
+        assert_eq!(std::fs::read(&sock).unwrap(), b"not a socket");
     }
 
     #[tokio::test]
-    async fn live_maelstromssh_instance_is_reused() {
+    async fn control_socket_round_trip_and_invalid_json() {
         let dir = tempfile::tempdir().unwrap();
-        let uid = current_uid();
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let runtime = ensure_private_dir(&dir.path().join("rt"), current_uid()).unwrap();
+        let lock = try_acquire_lock(&runtime).unwrap().unwrap();
+        let listener = bind_control_socket(&runtime, &lock).unwrap();
+
         let token = "a".repeat(64);
-        let app = crate::App::new(port, token.clone(), true, Some(dir.path().to_path_buf()));
-        let server = tokio::spawn({
-            let app = app.clone();
-            async move {
-                let _ = axum::serve(listener, crate::router(app)).await;
+        let app = App::new(18022, token.clone(), true, Some(runtime.clone()));
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(serve_control_socket(app.clone(), listener, cancel.clone()));
+
+        // 1. Valid request creates a 0600 redirect file containing token + &app=1.
+        let req = ControlRequest {
+            launch: None,
+            port: None,
+            no_browser: false,
+        };
+        let resp = match send_control_request(&socket_path(&runtime), &req).await {
+            Ok(r) => r,
+            Err(ControlConnectError::Transient(e) | ControlConnectError::Fatal(e)) => {
+                panic!("control request failed: {e}");
             }
-        });
-
-        // Matching token succeeds and is reused.
-        let rec = InstanceRecord {
-            pid: std::process::id(),
-            port,
-            token: token.clone(),
         };
-        let guard = write_instance_record(dir.path(), &rec).unwrap();
-        let found = tokio::task::spawn_blocking({
-            let path = dir.path().to_path_buf();
-            move || discover_or_cleanup(&path, uid)
-        })
-        .await
-        .unwrap();
-        assert_eq!(found, Some(rec));
-        drop(guard);
+        assert!(resp.error.is_none());
+        let redirect_path = PathBuf::from(resp.redirect.unwrap());
+        let meta = std::fs::symlink_metadata(&redirect_path).unwrap();
+        assert!(meta.is_file());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        let html = std::fs::read_to_string(&redirect_path).unwrap();
+        assert!(html.contains(&format!("http://127.0.0.1:18022/#token={token}&app=1")));
 
-        // Wrong token fails with 401 and is cleaned up as stale.
-        let bad = InstanceRecord {
-            pid: std::process::id(),
-            port,
-            token: "b".repeat(64),
+        // 2. Invalid JSON line receives an error reply.
+        let mut raw_stream = UnixStream::connect(socket_path(&runtime)).await.unwrap();
+        raw_stream.write_all(b"{not-json\n").await.unwrap();
+        raw_stream.flush().await.unwrap();
+        let mut line = String::new();
+        let mut reader = BufReader::new(&mut raw_stream);
+        reader.read_line(&mut line).await.unwrap();
+        let err_resp: ControlResponse = serde_json::from_str(&line).unwrap();
+        assert!(err_resp.error.is_some());
+        assert!(err_resp.redirect.is_none());
+
+        // 3. Port mismatch gets a clear error reply without creating a redirect file.
+        let bad_port = ControlRequest {
+            launch: None,
+            port: Some(19999),
+            no_browser: false,
         };
-        let guard = write_instance_record(dir.path(), &bad).unwrap();
-        std::mem::forget(guard);
-        let found = tokio::task::spawn_blocking({
-            let path = dir.path().to_path_buf();
-            move || discover_or_cleanup(&path, uid)
-        })
-        .await
-        .unwrap();
-        assert!(found.is_none());
-        assert!(!instance_path(dir.path()).exists());
-
-        server.abort();
-    }
-
-    #[test]
-    fn instance_guard_only_removes_own_pid_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let my_pid = std::process::id();
-        let guard = write_instance_record(dir.path(), &sample_record(my_pid, 8022)).unwrap();
-
-        // Overwrite with another PID: dropping the first guard must preserve the file.
-        let other_guard =
-            write_instance_record(dir.path(), &sample_record(my_pid + 1, 8023)).unwrap();
-        std::mem::forget(other_guard);
-        drop(guard);
-        let path = instance_path(dir.path());
-        assert!(path.exists());
-
-        // Guard matching the current PID in the file removes it on drop.
-        let matching = InstanceGuard {
-            path: path.clone(),
-            pid: my_pid + 1,
+        let resp = match send_control_request(&socket_path(&runtime), &bad_port).await {
+            Ok(r) => r,
+            Err(ControlConnectError::Transient(e) | ControlConnectError::Fatal(e)) => {
+                panic!("control request failed: {e}");
+            }
         };
-        drop(matching);
-        assert!(!path.exists());
+        assert!(resp.error.unwrap().contains("18022"));
+        assert!(resp.redirect.is_none());
+
+        // 4. Request with a LaunchSpec registers a 128-bit launch id in the fragment.
+        let spec = crate::launch::LaunchSpec::from_target(
+            maelstromssh_core::target::Target::tcp(
+                maelstromssh_core::config::Protocol::Telnet,
+                "switch.lan",
+                23,
+            ),
+            None,
+        );
+        let launch_req = ControlRequest {
+            launch: Some(spec),
+            port: Some(18022),
+            no_browser: false,
+        };
+        let resp = match send_control_request(&socket_path(&runtime), &launch_req).await {
+            Ok(r) => r,
+            Err(ControlConnectError::Transient(e) | ControlConnectError::Fatal(e)) => {
+                panic!("control request failed: {e}");
+            }
+        };
+        assert!(resp.error.is_none());
+        let launch_html = std::fs::read_to_string(resp.redirect.unwrap()).unwrap();
+        assert!(launch_html.contains(&format!("#token={token}&app=1&launch=")));
+
+        // 5. While draining, control socket refuses requests with draining=true.
+        app.begin_shutdown();
+        let resp = match send_control_request(&socket_path(&runtime), &req).await {
+            Ok(r) => r,
+            Err(ControlConnectError::Transient(e) | ControlConnectError::Fatal(e)) => {
+                panic!("control request failed: {e}");
+            }
+        };
+        assert!(resp.draining);
+        assert!(resp.error.is_some());
+        assert!(resp.redirect.is_none());
+
+        cancel.cancel();
+        let _ = server_task.await;
+        app.cleanup_redirects();
     }
 }

@@ -4,14 +4,15 @@
 //! keeps secrets and arbitrary filesystem paths out of URLs and WebSocket
 //! payloads.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
 use maelstromssh_core::config::{
     AuthMethod, FlowControl, ForwardKind, ForwardRule, Parity, ProfileStore, Protocol,
-    SerialSettings, SshConfig, parse_forward,
+    SerialSettings, SshConfig, forward_spec, parse_forward,
 };
+use maelstromssh_core::paths::expand_tilde;
 use maelstromssh_core::target::{JumpHost, Target, TargetArgs};
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +96,31 @@ pub struct LaunchSpec {
     pub log: Option<PathBuf>,
 }
 
+/// Public connection parameters returned when `ConnectLaunch` consumes a
+/// launch id, so the browser's Reconnect button can reconnect without seeing
+/// local filesystem paths (such as `--identity` or custom `--log`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PublicLaunchParams {
+    pub protocol: Protocol,
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<crate::api::WebAuthChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jump: Option<String>,
+    pub forwards: Vec<LaunchForwardParam>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<SerialSettings>,
+    pub log: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LaunchForwardParam {
+    pub kind: ForwardKind,
+    pub spec: String,
+}
+
 impl LaunchSpec {
     pub fn from_target(target: Target, log: Option<PathBuf>) -> Self {
         Self {
@@ -140,6 +166,68 @@ impl LaunchSpec {
         }
         .label()
     }
+
+    /// Public parameters safe to send to the browser for Reconnect.
+    /// Custom `--log` paths are collapsed to `log: true` (default log folder
+    /// on reconnect) and `--identity` paths are omitted.
+    pub fn public_params(&self) -> PublicLaunchParams {
+        let log = self.log.is_some();
+        if self.protocol == Protocol::Serial {
+            return PublicLaunchParams {
+                protocol: Protocol::Serial,
+                target: self.host.clone(),
+                port: None,
+                auth: None,
+                jump: None,
+                forwards: Vec::new(),
+                serial: self.serial,
+                log,
+            };
+        }
+        if self.protocol.is_tcp() {
+            return PublicLaunchParams {
+                protocol: self.protocol,
+                target: self.host.clone(),
+                port: Some(self.port),
+                auth: None,
+                jump: None,
+                forwards: Vec::new(),
+                serial: None,
+                log,
+            };
+        }
+        let auth = match self.auth {
+            AuthMethod::Password => Some(crate::api::WebAuthChoice::Password),
+            AuthMethod::Agent => Some(crate::api::WebAuthChoice::Agent),
+            AuthMethod::KeyboardInteractive => Some(crate::api::WebAuthChoice::KeyboardInteractive),
+            AuthMethod::Auto { .. } | AuthMethod::PublicKey { .. } => None,
+        };
+        let jump = (!self.jump.is_empty()).then(|| {
+            self.jump
+                .iter()
+                .map(|j| format!("{}@{}:{}", j.user, j.host, j.port))
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        let forwards = self
+            .forwards
+            .iter()
+            .map(|f| LaunchForwardParam {
+                kind: f.kind,
+                spec: forward_spec(f),
+            })
+            .collect();
+        PublicLaunchParams {
+            protocol: Protocol::Ssh,
+            target: format!("{}@{}", self.user, self.host),
+            port: Some(self.port),
+            auth,
+            jump,
+            forwards,
+            serial: None,
+            log,
+        }
+    }
 }
 
 /// One-time launch entry stored in `App.launches`.
@@ -149,7 +237,8 @@ pub struct LaunchEntry {
     pub expires: Instant,
 }
 
-/// Resolves CLI connection flags against the default profile store and SSH config.
+/// Resolves CLI connection flags against the default profile store and SSH config,
+/// resolving relative `--identity` and `--log` paths against the current working directory.
 /// Returns `Ok(None)` when no connection flags were passed.
 pub fn resolve_launch_spec(args: &Args) -> Result<Option<LaunchSpec>> {
     if !has_connection_args(args) {
@@ -157,18 +246,39 @@ pub fn resolve_launch_spec(args: &Args) -> Result<Option<LaunchSpec>> {
     }
     let store = ProfileStore::default_location()?;
     let ssh_config = SshConfig::load_default()?;
-    resolve_launch_spec_with(args, &store, &ssh_config)
+    let cwd = std::env::current_dir().ok();
+    resolve_launch_spec_in(args, &store, &ssh_config, cwd.as_deref())
 }
 
-/// Resolves CLI connection flags against an explicit profile store and SSH config.
+/// Resolves CLI connection flags against an explicit profile store and SSH config,
+/// using the current working directory for relative paths.
+#[cfg(test)]
 pub fn resolve_launch_spec_with(
     args: &Args,
     store: &ProfileStore,
     ssh_config: &SshConfig,
 ) -> Result<Option<LaunchSpec>> {
+    let cwd = std::env::current_dir().ok();
+    resolve_launch_spec_in(args, store, ssh_config, cwd.as_deref())
+}
+
+/// Resolves CLI connection flags against an explicit profile store, SSH config,
+/// and working directory (for relative `--identity` and `--log` paths).
+pub fn resolve_launch_spec_in(
+    args: &Args,
+    store: &ProfileStore,
+    ssh_config: &SshConfig,
+    cwd: Option<&Path>,
+) -> Result<Option<LaunchSpec>> {
     if !has_connection_args(args) {
         return Ok(None);
     }
+    let identity = args
+        .identity
+        .as_deref()
+        .map(|p| absolutize_arg_path(p, cwd));
+    let log = args.log.as_deref().map(|p| absolutize_arg_path(p, cwd));
+
     let target = if args.serial {
         let Some(ref dev) = args.target else {
             bail!("provide a serial device path (e.g. /dev/ttyUSB0)");
@@ -192,7 +302,7 @@ pub fn resolve_launch_spec_with(
         let mut target = TargetArgs {
             target: args.target.clone(),
             port: args.target_port,
-            identity: args.identity.clone(),
+            identity,
             profile: args.profile.clone(),
             auth: args.auth,
             jump: args.jump.clone(),
@@ -215,7 +325,18 @@ pub fn resolve_launch_spec_with(
         target.forwards.extend(forwards);
         target
     };
-    Ok(Some(LaunchSpec::from_target(target, args.log.clone())))
+    Ok(Some(LaunchSpec::from_target(target, log)))
+}
+
+fn absolutize_arg_path(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    let expanded = expand_tilde(path);
+    if expanded.is_absolute() {
+        return expanded;
+    }
+    match cwd {
+        Some(dir) => dir.join(expanded),
+        None => expanded,
+    }
 }
 
 fn has_connection_args(args: &Args) -> bool {

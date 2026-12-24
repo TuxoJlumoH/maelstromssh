@@ -6,7 +6,8 @@
 //!   no cookie: browsers send cookies to every port on 127.0.0.1, so another
 //!   local program could have collected it. The link carries the token in
 //!   its `#fragment`, which browsers never send to a server, and the page
-//!   keeps it in `localStorage`, which is separate for each port;
+//!   keeps it in `localStorage` (or `sessionStorage` in `--app` mode), which
+//!   is separate for each port;
 //! - downloads, which the browser starts itself, use one-time tickets;
 //! - the `Host` header must name this server (blocks DNS rebinding);
 //! - WebSockets and requests that change something must come from this
@@ -28,8 +29,17 @@ const WS_TOKEN_PREFIX: &str = "token-";
 
 /// 32 random bytes as hex.
 pub fn new_token() -> anyhow::Result<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random token: {e}"))?;
+    random_hex::<32>("random token")
+}
+
+/// 16 random bytes (128-bit) as hex for one-time launch ids.
+pub fn new_launch_id() -> anyhow::Result<String> {
+    random_hex::<16>("random launch id")
+}
+
+fn random_hex<const N: usize>(label: &str) -> anyhow::Result<String> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -97,6 +107,9 @@ pub async fn require_token(State(app): State<Arc<App>>, req: Request, next: Next
             return (StatusCode::FORBIDDEN, "cross-origin request").into_response();
         }
     }
+    if is_websocket && app.is_draining() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "server is shutting down").into_response();
+    }
     next.run(req).await
 }
 
@@ -132,6 +145,14 @@ mod tests {
     fn tokens_are_random_hex() {
         let (a, b) = (new_token().unwrap(), new_token().unwrap());
         assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn launch_ids_are_128_bit_random_hex() {
+        let (a, b) = (new_launch_id().unwrap(), new_launch_id().unwrap());
+        assert_eq!(a.len(), 32);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
     }

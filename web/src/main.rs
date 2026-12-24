@@ -37,11 +37,17 @@ pub const REDIRECT_FILE_LIFETIME: Duration = Duration::from_secs(30);
 /// How long a one-time CLI launch spec stays valid waiting for the browser tab.
 const LAUNCH_LIFETIME: Duration = Duration::from_secs(300);
 
+/// Maximum number of unconsumed launch specs queued on the server.
+pub const MAX_PENDING_LAUNCHES: usize = 16;
+
 /// Tried first when `--port` is not given; a free port is used if that is taken.
 const DEFAULT_PORT: u16 = 8022;
 
-/// Maximum time waited for graceful server shutdown after cancellation.
-const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
+/// Maximum time waited for graceful HTTP server shutdown after cancellation.
+const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// Maximum time waited for active session tasks to finish and close logs.
+const SESSION_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -122,6 +128,40 @@ pub struct App {
     pub tickets: Mutex<HashMap<String, api::Ticket>>,
     /// One-time CLI startup launch specs (see `launch`).
     pub launches: Mutex<HashMap<String, launch::LaunchEntry>>,
+    /// Count of active spawned session tasks so shutdown can wait for logs to close.
+    pub active_sessions: tokio::sync::watch::Sender<usize>,
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("port", &self.port)
+            .field("app_mode", &self.app_mode)
+            .field("token", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// RAII guard for an admitted WebSocket (terminal or presence).
+pub struct WsGuard(Option<Arc<App>>);
+
+impl Drop for WsGuard {
+    fn drop(&mut self) {
+        if let Some(app) = self.0.take() {
+            app.ws_close();
+        }
+    }
+}
+
+/// RAII guard for a running session task so shutdown waits for log close.
+pub struct SessionGuard(Arc<App>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.0.active_sessions.send_modify(|n| {
+            *n = n.saturating_sub(1);
+        });
+    }
 }
 
 impl App {
@@ -133,6 +173,7 @@ impl App {
     ) -> Arc<Self> {
         let idle = app_mode
             .then(|| Mutex::new(idle::IdleState::new(Instant::now(), idle::APP_IDLE_GRACE)));
+        let (active_sessions, _) = tokio::sync::watch::channel(0usize);
         Arc::new(Self {
             token,
             port,
@@ -145,15 +186,19 @@ impl App {
             next_id: AtomicU64::new(1),
             tickets: Mutex::default(),
             launches: Mutex::default(),
+            active_sessions,
         })
     }
 
     pub fn register_launch(&self, spec: launch::LaunchSpec) -> Result<(String, String)> {
-        let id = auth::new_token()?;
+        let id = auth::new_launch_id()?;
         let title = spec.label();
         let now = Instant::now();
         let mut launches = self.launches.lock().unwrap_or_else(|p| p.into_inner());
         launches.retain(|_, entry| entry.expires > now);
+        if launches.len() >= MAX_PENDING_LAUNCHES {
+            anyhow::bail!("too many pending launches (limit {MAX_PENDING_LAUNCHES})");
+        }
         launches.insert(
             id.clone(),
             launch::LaunchEntry {
@@ -191,15 +236,18 @@ impl App {
             .cloned()
     }
 
-    pub fn ws_open(&self) {
-        if let Some(idle) = &self.idle {
-            idle.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .on_ws_open(Instant::now());
-        }
+    pub fn try_acquire_ws_guard(self: &Arc<Self>) -> Option<WsGuard> {
+        let Some(idle) = &self.idle else {
+            return Some(WsGuard(None));
+        };
+        let admitted = idle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .try_admit_ws(Instant::now());
+        admitted.then(|| WsGuard(Some(self.clone())))
     }
 
-    pub fn ws_close(&self) {
+    fn ws_close(&self) {
         if let Some(idle) = &self.idle {
             idle.lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -207,20 +255,56 @@ impl App {
         }
     }
 
-    pub fn touch_idle(&self) {
-        if let Some(idle) = &self.idle {
-            idle.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .on_activity(Instant::now());
-        }
+    pub fn try_admit_control(&self) -> bool {
+        let Some(idle) = &self.idle else {
+            return true;
+        };
+        idle.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .try_admit_control(Instant::now())
     }
 
-    pub fn should_idle_exit(&self) -> bool {
+    pub fn is_draining(&self) -> bool {
+        self.idle
+            .as_ref()
+            .is_some_and(|m| m.lock().unwrap_or_else(|p| p.into_inner()).is_draining())
+    }
+
+    pub fn try_begin_idle_drain(&self) -> bool {
         self.idle.as_ref().is_some_and(|m| {
             m.lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .should_exit(Instant::now())
+                .try_begin_drain(Instant::now())
         })
+    }
+
+    pub fn begin_shutdown(&self) {
+        if let Some(idle) = &self.idle {
+            idle.lock().unwrap_or_else(|p| p.into_inner()).begin_drain();
+        }
+        self.shutdown.cancel();
+    }
+
+    pub fn enter_session(self: &Arc<Self>) -> SessionGuard {
+        self.active_sessions.send_modify(|n| *n += 1);
+        SessionGuard(self.clone())
+    }
+
+    pub async fn wait_for_sessions(&self, timeout: Duration) {
+        let mut rx = self.active_sessions.subscribe();
+        let _ = tokio::time::timeout(timeout, rx.wait_for(|&count| count == 0)).await;
+    }
+
+    pub fn create_and_track_redirect(self: &Arc<Self>, dir: &Path, url: &str) -> Result<PathBuf> {
+        let path = instance::create_redirect_file(dir, url)?;
+        self.track_redirect(path.clone());
+        let app_cleanup = self.clone();
+        let cleanup_path = path.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(REDIRECT_FILE_LIFETIME).await;
+            app_cleanup.remove_redirect(&cleanup_path);
+        });
+        Ok(path)
     }
 
     pub fn track_redirect(&self, path: PathBuf) {
@@ -270,11 +354,16 @@ async fn main() -> Result<()> {
     }
 }
 
-fn build_url(port: u16, token: &str, launch_id: Option<&str>) -> String {
-    match launch_id {
-        Some(id) => format!("http://127.0.0.1:{port}/#token={token}&launch={id}"),
-        None => format!("http://127.0.0.1:{port}/#token={token}"),
+pub fn build_url(port: u16, token: &str, app_mode: bool, launch_id: Option<&str>) -> String {
+    let mut url = format!("http://127.0.0.1:{port}/#token={token}");
+    if app_mode {
+        url.push_str("&app=1");
     }
+    if let Some(id) = launch_id {
+        url.push_str("&launch=");
+        url.push_str(id);
+    }
+    url
 }
 
 async fn bind_port(port: Option<u16>) -> Result<TcpListener> {
@@ -300,7 +389,7 @@ async fn run_default_mode(args: &Args, launch_spec: Option<launch::LaunchSpec>) 
 
     // The token (and optional one-time launch id) goes in the fragment, which
     // the browser never sends anywhere.
-    let url = build_url(port, &app.token, launch_id.as_deref());
+    let url = build_url(port, &app.token, false, launch_id.as_deref());
     println!("MaelstromSSH web UI: {url}");
     println!("Only this machine can connect. Keep the link private; Ctrl-C stops the server.");
     let opener = if args.no_browser {
@@ -335,78 +424,58 @@ async fn run_default_mode(args: &Args, launch_spec: Option<launch::LaunchSpec>) 
 }
 
 async fn run_app_mode(args: &Args, launch_spec: Option<launch::LaunchSpec>) -> Result<()> {
-    let runtime_dir = instance::runtime_dir(None)?;
-    let uid = instance::current_uid();
-    let lock = instance::acquire_lock(&runtime_dir)?;
-    let existing = tokio::task::spawn_blocking({
-        let dir = runtime_dir.clone();
-        move || instance::discover_or_cleanup(&dir, uid)
-    })
-    .await?;
+    let runtime_dir = instance::runtime_dir()?;
+    let mut req = instance::ControlRequest {
+        launch: launch_spec,
+        port: args.port,
+        no_browser: args.no_browser,
+    };
 
-    if let Some(ref record) = existing
-        && args.port.is_none_or(|p| p == record.port)
-    {
-        let record = record.clone();
-        drop(lock);
-        return handoff_existing_instance(&runtime_dir, &record, args.no_browser, launch_spec)
-            .await;
-    }
+    let lock = match instance::acquire_or_handoff(&runtime_dir, &req).await? {
+        instance::AcquireOrHandoff::Server(lock) => lock,
+        instance::AcquireOrHandoff::HandedOff { redirect, port } => {
+            if !args.no_browser {
+                if let Some(path) = redirect {
+                    spawn_xdg_open(&path);
+                }
+            } else if let Some(port) = port {
+                println!("MaelstromSSH web UI running on 127.0.0.1:{port}");
+            }
+            return Ok(());
+        }
+    };
 
     let listener = bind_port(args.port).await?;
     let port = listener.local_addr()?.port();
-    let token = auth::new_token()?;
-
-    // If `--port` was explicitly requested and differs from a live primary
-    // instance, leave the primary instance file untouched.
-    let instance_guard = if existing.is_none() {
-        Some(instance::write_instance_record(
-            &runtime_dir,
-            &instance::InstanceRecord {
-                pid: std::process::id(),
-                port,
-                token: token.clone(),
-            },
-        )?)
-    } else {
-        None
-    };
-    drop(lock);
-
-    let app = App::new(port, token, true, Some(runtime_dir.clone()));
-    let launch_id = match launch_spec {
+    let sock_listener = instance::bind_control_socket(&runtime_dir, &lock)?;
+    let app = App::new(port, auth::new_token()?, true, Some(runtime_dir.clone()));
+    let launch_id = match req.launch.take() {
         Some(spec) => Some(app.register_launch(spec)?.0),
         None => None,
     };
-    let url = build_url(port, &app.token, launch_id.as_deref());
-    println!("MaelstromSSH web UI: {url}");
-    println!(
-        "Only this machine can connect. Keep the link private; exits automatically after the browser closes."
-    );
+
+    println!("MaelstromSSH web UI running on 127.0.0.1:{port}");
+    println!("Only this machine can connect; exits automatically after the browser closes.");
 
     if !args.no_browser {
-        let filename = format!("maelstromssh-web-{port}-{}.html", std::process::id());
-        if let Some(path) = open_browser_in(&runtime_dir, &filename, &url) {
-            app.track_redirect(path.clone());
-            let app_cleanup = app.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(REDIRECT_FILE_LIFETIME).await;
-                app_cleanup.remove_redirect(&path);
-            });
+        let url = build_url(port, &app.token, true, launch_id.as_deref());
+        match app.create_and_track_redirect(&runtime_dir, &url) {
+            Ok(path) => spawn_xdg_open(&path),
+            Err(e) => eprintln!("Could not open a browser ({e})."),
         }
     }
 
     let mut terminate = signal(SignalKind::terminate()).context("SIGTERM handler")?;
     let mut hangup = signal(SignalKind::hangup()).context("SIGHUP handler")?;
     tokio::spawn({
-        let shutdown = app.shutdown.clone();
+        let app = app.clone();
         async move {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = terminate.recv() => {}
                 _ = hangup.recv() => {}
             }
-            shutdown.cancel();
+            app.begin_shutdown();
         }
     });
     tokio::spawn({
@@ -414,13 +483,20 @@ async fn run_app_mode(args: &Args, launch_spec: Option<launch::LaunchSpec>) -> R
         async move {
             loop {
                 tokio::time::sleep(idle::IDLE_CHECK_INTERVAL).await;
-                if app.should_idle_exit() {
+                if app.try_begin_idle_drain() {
                     app.shutdown.cancel();
                     break;
                 }
             }
         }
     });
+
+    let sock_cancel = CancellationToken::new();
+    let sock_task = tokio::spawn(instance::serve_control_socket(
+        app.clone(),
+        sock_listener,
+        sock_cancel.clone(),
+    ));
 
     let shutdown = app.shutdown.clone();
     let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(
@@ -437,64 +513,31 @@ async fn run_app_mode(args: &Args, launch_spec: Option<launch::LaunchSpec>) -> R
         }
     };
 
+    app.begin_shutdown();
+    app.wait_for_sessions(SESSION_SHUTDOWN_WAIT).await;
+    sock_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), sock_task).await;
+    let _ = std::fs::remove_file(instance::socket_path(&runtime_dir));
     app.cleanup_redirects();
-    drop(instance_guard);
+    drop(lock);
     result
 }
 
-async fn handoff_existing_instance(
-    runtime_dir: &Path,
-    record: &instance::InstanceRecord,
-    no_browser: bool,
-    launch_spec: Option<launch::LaunchSpec>,
-) -> Result<()> {
-    let launch_id = match launch_spec {
-        Some(spec) => {
-            let dir = runtime_dir.to_path_buf();
-            let port = record.port;
-            let token = record.token.clone();
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    instance::register_launch(&dir, port, &token, &spec)
-                })
-                .await??,
-            )
-        }
-        None => None,
-    };
-    let url = build_url(record.port, &record.token, launch_id.as_deref());
-    if no_browser {
-        println!("MaelstromSSH web UI: {url}");
-        return Ok(());
+fn spawn_xdg_open(path: &Path) {
+    let spawned = std::process::Command::new("xdg-open")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Err(e) = spawned {
+        eprintln!("xdg-open is not available ({e}).");
     }
-
-    let filename = format!(
-        "maelstromssh-web-{}-{}.html",
-        record.port,
-        std::process::id()
-    );
-    if let Some(path) = open_browser_in(runtime_dir, &filename, &url) {
-        let port = record.port;
-        let token = record.token.clone();
-        let reg = tokio::task::spawn_blocking(move || {
-            instance::register_redirect(port, &token, &filename)
-        })
-        .await?;
-        if let Err(e) = reg {
-            let _ = std::fs::remove_file(&path);
-            return Err(e);
-        }
-    }
-    Ok(())
 }
 
 fn router(app: Arc<App>) -> Router {
-    let api = Router::new()
+    let mut api = Router::new()
         .route("/ws", get(conn::ws))
-        .route("/api/ping", get(api::ping))
-        .route("/api/heartbeat", post(api::heartbeat))
-        .route("/api/app/redirect", post(api::app_redirect))
-        .route("/api/app/launch", post(api::app_launch))
         .route("/api/launch/{id}", get(api::launch_info))
         .route("/api/hosts", get(api::hosts))
         .route("/api/serial-ports", get(api::serial_ports))
@@ -509,11 +552,14 @@ fn router(app: Arc<App>) -> Router {
         .route(
             "/api/conn/{id}/upload",
             put(api::upload).layer(axum::extract::DefaultBodyLimit::disable()),
-        )
-        .layer(middleware::from_fn_with_state(
-            app.clone(),
-            auth::require_token,
-        ));
+        );
+    if app.app_mode {
+        api = api.route("/api/presence", get(conn::presence_ws));
+    }
+    let api = api.layer(middleware::from_fn_with_state(
+        app.clone(),
+        auth::require_token,
+    ));
 
     Router::new()
         .route("/", get(assets::index))

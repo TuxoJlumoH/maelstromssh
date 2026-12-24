@@ -143,10 +143,11 @@ Login prompts appear as dialogs, and closing a connected tab asks first.
 Ctrl-C in the terminal where it runs stops the server.
 
 Optional **app mode** (`--app`, also installed as the **MaelstromSSH Web**
-application menu entry) reuses an already running `--app` instance instead of
-starting a second server, and exits automatically once all of its browser
-tabs are closed. Without `--app`, `maelstromssh-web` runs as a normal
-browser-tab server until stopped.
+application menu entry) reuses an already running `--app` instance over a
+private user-only socket instead of starting a second server, keeps the token
+out of terminal output and persistent instance files, and exits automatically
+once all of its browser tabs are closed. Without `--app`, `maelstromssh-web`
+runs as a normal browser-tab server until stopped.
 
 **Security:** the server only accepts connections from this machine, and only
 with the random login link it prints at startup (which stops working when the

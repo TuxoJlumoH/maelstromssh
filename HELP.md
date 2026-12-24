@@ -444,11 +444,12 @@ invalid, and the page then asks for the new one. When started without a
 - **Optional app mode (`--app`)**: `maelstromssh-web --app` (also launched
   from the **MaelstromSSH Web** desktop menu entry) is opt-in for desktop
   use. If an `--app` instance is already running for your user, launching
-  `maelstromssh-web --app` again opens a new tab on that server instead of
-  starting another one (unless a different `--port` is explicitly given).
-  An `--app` server exits automatically 60 seconds after its last browser
-  tab is closed. Without `--app`, no instance file is created and the server
-  never auto-exits.
+  `maelstromssh-web --app` again hands off to that server over a private
+  Unix socket in `$XDG_RUNTIME_DIR/maelstromssh` instead of starting another
+  one (and refuses a conflicting `--port`). An `--app` server exits
+  automatically 60 seconds after its last browser tab is closed. Without
+  `--app`, no runtime directory, lock, control socket, or idle timer is
+  created and the server never auto-exits.
 
 - **Connect**: *New connection* (`user@host` or an ssh_config alias, optional
   port, key file, auth method, jump host, and initial `-L`/`-R`/`-D`
@@ -497,9 +498,12 @@ invalid, and the page then asks for the new one. When started without a
 Security: every request must carry the token and name this server in `Host`
 (blocks DNS rebinding); WebSockets and changes must come from the app's
 own page (`Origin` check). The browser is opened through a private (0600)
-redirect file, so the token never appears in a process list. Passwords are
-never stored. Anyone who can run programs as you can still reach your SSH
-keys anyway; the web UI does not change that.
+redirect file, so the token never appears in a process list. In `--app` mode
+the token is never printed to standard output or stored in a persistent
+instance file, and the page keeps the token in per-tab `sessionStorage`
+instead of `localStorage`. Passwords are never stored. Threat model: other
+local users are kept out; programs running as the same user are trusted (as
+they can read `~/.ssh` anyway).
 
 The token travels in a request header, never in a cookie: browsers send
 cookies for 127.0.0.1 to every port, so other programs there could read it.
