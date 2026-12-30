@@ -22,7 +22,7 @@ toml = "1"
 tracing = "0.1"
 dirs = "7"
 clap = { version = "4", features = ["derive"], optional = true }
-rpassword = { version = "7", optional = true }
+rpassword = { version = "8", optional = true }
 tokio-serial = "5.5"
 libc = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
